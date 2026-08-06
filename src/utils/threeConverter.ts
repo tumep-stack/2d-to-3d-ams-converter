@@ -6,7 +6,8 @@ import {
   traceBinaryContours,
   simplifyPolygon,
   getPolygonArea,
-  isPointInPolygon
+  isPointInPolygon,
+  getOutlineMask
 } from './imageProcessor';
 
 /**
@@ -153,6 +154,11 @@ export function generate3DModelGroup(
     });
   }
 
+  // Calculate boundary outline mask if enabled
+  const outlineMask = settings.outlineEnabled
+    ? getOutlineMask(assignments, colors, width, height, settings)
+    : null;
+
   // Determine colors to process. If smartBackgroundRemoval is enabled, we process all colors
   // because inactive colors might have non-excluded contiguous inner details that should be printed.
   const colorsToProcess = colors
@@ -166,6 +172,9 @@ export function generate3DModelGroup(
     let maskPixelCount = 0;
     for (let i = 0; i < assignments.length; i++) {
       if (assignments[i] === spec.originalIdx && excluded[i] === 0) {
+        if (outlineMask && outlineMask[i] === 1) {
+          continue; // subtract outline pixels from individual color regions
+        }
         mask[i] = 1;
         maskPixelCount++;
       }
@@ -304,6 +313,136 @@ export function generate3DModelGroup(
       name: `Color Part ${activeIdx + 1} (${spec.hex})`,
     });
   });
+
+  // 3. Generate a separate mesh for the boundary outline if enabled and pixels exist
+  if (outlineMask) {
+    let outlinePixelCount = 0;
+    for (let i = 0; i < outlineMask.length; i++) {
+      if (outlineMask[i] === 1) outlinePixelCount++;
+    }
+
+    if (outlinePixelCount > 0) {
+      // A. Trace contours of the outline mask
+      const contours = traceBinaryContours(outlineMask, width, height);
+      if (contours.length > 0) {
+        // B. Group contours into outer loops and holes
+        const outers: { points: { x: number; y: number }[]; area: number }[] = [];
+        const holes: { points: { x: number; y: number }[]; area: number }[] = [];
+
+        contours.forEach((contour) => {
+          const area = getPolygonArea(contour.points);
+          if (area > 0) {
+            outers.push({ points: contour.points, area });
+          } else if (area < 0) {
+            holes.push({ points: contour.points, area });
+          }
+        });
+
+        // Sort outers by area descending to process largest first
+        outers.sort((a, b) => b.area - a.area);
+
+        // Map each hole to its parent outer contour
+        const outerWithHoles = outers.map((outer) => ({
+          outer: outer.points,
+          holes: [] as { x: number; y: number }[][],
+        }));
+
+        holes.forEach((hole) => {
+          const firstPoint = hole.points[0];
+          let bestOuterIdx = -1;
+          let minOuterArea = Infinity;
+
+          outers.forEach((outer, idx) => {
+            if (isPointInPolygon(firstPoint, outer.points)) {
+              if (outer.area < minOuterArea) {
+                minOuterArea = outer.area;
+                bestOuterIdx = idx;
+              }
+            }
+          });
+
+          if (bestOuterIdx !== -1) {
+            outerWithHoles[bestOuterIdx].holes.push(hole.points);
+          }
+        });
+
+        // C. Create Shape objects for the outline
+        const shapes: THREE.Shape[] = [];
+
+        outerWithHoles.forEach(({ outer, holes: shapeHoles }) => {
+          // Simplify the outer contour
+          const simplifiedOuter = simplifyPolygon(outer, settings.edgeSmoothing);
+          if (simplifiedOuter.length < 3) return;
+
+          const shape = new THREE.Shape();
+          // Translate to centered coordinates
+          const startX = (simplifiedOuter[0].x - width / 2) * scaleX;
+          const startY = -(simplifiedOuter[0].y - height / 2) * scaleY;
+          shape.moveTo(startX, startY);
+
+          for (let i = 1; i < simplifiedOuter.length; i++) {
+            const px = (simplifiedOuter[i].x - width / 2) * scaleX;
+            const py = -(simplifiedOuter[i].y - height / 2) * scaleY;
+            shape.lineTo(px, py);
+          }
+          shape.closePath();
+
+          // Add holes
+          shapeHoles.forEach((hole) => {
+            const simplifiedHole = simplifyPolygon(hole, settings.edgeSmoothing);
+            if (simplifiedHole.length < 3) return;
+
+            const path = new THREE.Path();
+            const holeStartX = (simplifiedHole[0].x - width / 2) * scaleX;
+            const holeStartY = -(simplifiedHole[0].y - height / 2) * scaleY;
+            path.moveTo(holeStartX, holeStartY);
+
+            for (let i = 1; i < simplifiedHole.length; i++) {
+              const px = (simplifiedHole[i].x - width / 2) * scaleX;
+              const py = -(simplifiedHole[i].y - height / 2) * scaleY;
+              path.lineTo(px, py);
+            }
+            path.closePath();
+            shape.holes.push(path);
+          });
+
+          shapes.push(shape);
+        });
+
+        if (shapes.length > 0) {
+          // The outline is extruded the full height from the base offset to the top
+          const extrusionDepth = settings.thickness;
+          const zPosition = baseOffset;
+
+          const extrudeSettings = {
+            depth: extrusionDepth,
+            bevelEnabled: false,
+            steps: 1,
+          };
+
+          const geometry = new THREE.ExtrudeGeometry(shapes, extrudeSettings);
+          geometry.translate(0, 0, zPosition);
+
+          const material = new THREE.MeshStandardMaterial({
+            color: new THREE.Color(settings.outlineColor),
+            roughness: 0.6,
+            metalness: 0.1,
+            side: THREE.DoubleSide,
+          });
+
+          const mesh = new THREE.Mesh(geometry, material);
+          mesh.name = "Boundary_Outline";
+
+          group.add(mesh);
+          meshesList.push({
+            mesh,
+            hex: settings.outlineColor,
+            name: "Boundary Outline",
+          });
+        }
+      }
+    }
+  }
 
   return { group, meshes: meshesList };
 }
