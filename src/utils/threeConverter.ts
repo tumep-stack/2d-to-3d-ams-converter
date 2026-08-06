@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { extractColorRectangles, ColorSpec, ImageSettings } from './imageProcessor';
+import { extractColorRectangles, ColorSpec, ImageSettings, getExcludedPixels } from './imageProcessor';
 
 /**
  * Creates a highly-optimized THREE.BufferGeometry representing a set of 3D boxes.
@@ -9,7 +9,8 @@ export function createMergedBoxesGeometry(
   rects: { x: number; y: number; w: number; h: number }[],
   imgWidth: number,
   imgHeight: number,
-  scale: number,
+  scaleX: number,
+  scaleY: number,
   zStart: number,
   zEnd: number
 ): THREE.BufferGeometry {
@@ -31,10 +32,10 @@ export function createMergedBoxesGeometry(
     const rect = rects[i];
 
     // Compute dimensions and positions in centered 3D space
-    const xMin = (rect.x - imgWidth / 2) * scale;
-    const xMax = (rect.x + rect.w - imgWidth / 2) * scale;
-    const yMax = -(rect.y - imgHeight / 2) * scale;
-    const yMin = -(rect.y + rect.h - imgHeight / 2) * scale;
+    const xMin = (rect.x - imgWidth / 2) * scaleX;
+    const xMax = (rect.x + rect.w - imgWidth / 2) * scaleX;
+    const yMax = -(rect.y - imgHeight / 2) * scaleY;
+    const yMin = -(rect.y + rect.h - imgHeight / 2) * scaleY;
 
     const vOffset = i * verticesPerBox;
     const pOffset = vOffset * 3;
@@ -109,17 +110,20 @@ export function generate3DModelGroup(
   const group = new THREE.Group();
   const meshesList: { mesh: THREE.Mesh; hex: string; name: string }[] = [];
 
-  // Target size: fit model in 150mm x 150mm square
-  const maxDim = Math.max(width, height);
-  const scale = 150.0 / maxDim;
+  // Calculate separate scaling factors for X and Y dimensions
+  const scaleX = settings.widthMM / width;
+  const scaleY = settings.heightMM / height;
+
+  // Calculate excluded background pixels mask
+  const excluded = getExcludedPixels(assignments, colors, width, height, settings.smartBackgroundRemoval);
 
   // Track base offset for extrusion
   const baseOffset = settings.basePlateEnabled ? settings.basePlateThickness : 0;
 
   // 1. Add Base Plate if enabled
   if (settings.basePlateEnabled && settings.basePlateThickness > 0) {
-    const baseWidth = width * scale;
-    const baseHeight = height * scale;
+    const baseWidth = settings.widthMM;
+    const baseHeight = settings.heightMM;
     const baseGeo = new THREE.BoxGeometry(baseWidth, baseHeight, settings.basePlateThickness);
 
     const baseMat = new THREE.MeshStandardMaterial({
@@ -141,12 +145,15 @@ export function generate3DModelGroup(
     });
   }
 
-  // Find active colors
-  const activeColorSpecs = colors.map((c, i) => ({ ...c, originalIdx: i })).filter((c) => c.active);
+  // Determine colors to process. If smartBackgroundRemoval is enabled, we process all colors
+  // because inactive colors might have non-excluded contiguous inner details that should be printed.
+  const colorsToProcess = colors
+    .map((c, i) => ({ ...c, originalIdx: i }))
+    .filter((c) => settings.smartBackgroundRemoval || c.active);
 
-  // 2. Generate meshes for each active color
-  activeColorSpecs.forEach((spec, activeIdx) => {
-    const rects = extractColorRectangles(assignments, spec.originalIdx, width, height);
+  // 2. Generate meshes for each processed color
+  colorsToProcess.forEach((spec, activeIdx) => {
+    const rects = extractColorRectangles(assignments, spec.originalIdx, width, height, excluded);
     if (rects.length === 0) return;
 
     let zStart = baseOffset;
@@ -155,12 +162,12 @@ export function generate3DModelGroup(
     if (!settings.puzzleMode) {
       // Stacked Mode: each active layer builds on top or is extruded from Z = 0 (with baseOffset)
       // To ensure support and a strong bond, we start from Z = baseOffset and go up to its layered height.
-      const layerCount = activeColorSpecs.length;
+      const layerCount = colorsToProcess.length;
       const step = settings.thickness / layerCount;
       zEnd = baseOffset + (activeIdx + 1) * step;
     }
 
-    const geometry = createMergedBoxesGeometry(rects, width, height, scale, zStart, zEnd);
+    const geometry = createMergedBoxesGeometry(rects, width, height, scaleX, scaleY, zStart, zEnd);
 
     const material = new THREE.MeshStandardMaterial({
       color: new THREE.Color(spec.hex),
