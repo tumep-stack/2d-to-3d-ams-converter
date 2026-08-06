@@ -1,5 +1,13 @@
 import * as THREE from 'three';
-import { extractColorRectangles, ColorSpec, ImageSettings, getExcludedPixels } from './imageProcessor';
+import {
+  ColorSpec,
+  ImageSettings,
+  getExcludedPixels,
+  traceBinaryContours,
+  simplifyPolygon,
+  getPolygonArea,
+  isPointInPolygon
+} from './imageProcessor';
 
 /**
  * Creates a highly-optimized THREE.BufferGeometry representing a set of 3D boxes.
@@ -151,29 +159,139 @@ export function generate3DModelGroup(
     .map((c, i) => ({ ...c, originalIdx: i }))
     .filter((c) => settings.smartBackgroundRemoval || c.active);
 
-  // 2. Generate meshes for each processed color
+  // 2. Generate meshes for each processed color using Marching Squares + THREE.ExtrudeGeometry
   colorsToProcess.forEach((spec, activeIdx) => {
-    const rects = extractColorRectangles(assignments, spec.originalIdx, width, height, excluded);
-    if (rects.length === 0) return;
-
-    let zStart = baseOffset;
-    let zEnd = baseOffset + settings.thickness;
-
-    if (!settings.puzzleMode) {
-      // Stacked Mode: each active layer builds on top or is extruded from Z = 0 (with baseOffset)
-      // To ensure support and a strong bond, we start from Z = baseOffset and go up to its layered height.
-      const layerCount = colorsToProcess.length;
-      const step = settings.thickness / layerCount;
-      zEnd = baseOffset + (activeIdx + 1) * step;
+    // A. Generate a binary mask for this color
+    const mask = new Uint8Array(width * height);
+    let maskPixelCount = 0;
+    for (let i = 0; i < assignments.length; i++) {
+      if (assignments[i] === spec.originalIdx && excluded[i] === 0) {
+        mask[i] = 1;
+        maskPixelCount++;
+      }
     }
 
-    const geometry = createMergedBoxesGeometry(rects, width, height, scaleX, scaleY, zStart, zEnd);
+    if (maskPixelCount === 0) return;
+
+    // B. Trace binary contours
+    const contours = traceBinaryContours(mask, width, height);
+    if (contours.length === 0) return;
+
+    // C. Group contours into outer loops and holes
+    const outers: { points: { x: number; y: number }[]; area: number }[] = [];
+    const holes: { points: { x: number; y: number }[]; area: number }[] = [];
+
+    contours.forEach((contour) => {
+      const area = getPolygonArea(contour.points);
+      if (area > 0) {
+        outers.push({ points: contour.points, area });
+      } else if (area < 0) {
+        holes.push({ points: contour.points, area });
+      }
+    });
+
+    // Sort outers by area descending to process largest first
+    outers.sort((a, b) => b.area - a.area);
+
+    // Map each hole to its parent outer contour (which is the smallest outer contour that contains it)
+    const outerWithHoles = outers.map((outer) => ({
+      outer: outer.points,
+      holes: [] as { x: number; y: number }[][],
+    }));
+
+    holes.forEach((hole) => {
+      // Find the smallest outer contour that contains the first point of the hole
+      const firstPoint = hole.points[0];
+      let bestOuterIdx = -1;
+      let minOuterArea = Infinity;
+
+      outers.forEach((outer, idx) => {
+        if (isPointInPolygon(firstPoint, outer.points)) {
+          if (outer.area < minOuterArea) {
+            minOuterArea = outer.area;
+            bestOuterIdx = idx;
+          }
+        }
+      });
+
+      if (bestOuterIdx !== -1) {
+        outerWithHoles[bestOuterIdx].holes.push(hole.points);
+      }
+    });
+
+    // D. Create THREE.Shape objects
+    const shapes: THREE.Shape[] = [];
+
+    outerWithHoles.forEach(({ outer, holes: shapeHoles }) => {
+      // Simplify the outer contour
+      const simplifiedOuter = simplifyPolygon(outer, settings.edgeSmoothing);
+      if (simplifiedOuter.length < 3) return;
+
+      const shape = new THREE.Shape();
+      // Translate to centered coordinates
+      const startX = (simplifiedOuter[0].x - width / 2) * scaleX;
+      const startY = -(simplifiedOuter[0].y - height / 2) * scaleY;
+      shape.moveTo(startX, startY);
+
+      for (let i = 1; i < simplifiedOuter.length; i++) {
+        const px = (simplifiedOuter[i].x - width / 2) * scaleX;
+        const py = -(simplifiedOuter[i].y - height / 2) * scaleY;
+        shape.lineTo(px, py);
+      }
+      shape.closePath();
+
+      // Add holes
+      shapeHoles.forEach((hole) => {
+        const simplifiedHole = simplifyPolygon(hole, settings.edgeSmoothing);
+        if (simplifiedHole.length < 3) return;
+
+        const path = new THREE.Path();
+        const holeStartX = (simplifiedHole[0].x - width / 2) * scaleX;
+        const holeStartY = -(simplifiedHole[0].y - height / 2) * scaleY;
+        path.moveTo(holeStartX, holeStartY);
+
+        for (let i = 1; i < simplifiedHole.length; i++) {
+          const px = (simplifiedHole[i].x - width / 2) * scaleX;
+          const py = -(simplifiedHole[i].y - height / 2) * scaleY;
+          path.lineTo(px, py);
+        }
+        path.closePath();
+        shape.holes.push(path);
+      });
+
+      shapes.push(shape);
+    });
+
+    if (shapes.length === 0) return;
+
+    // E. Determine Extrusion Depth & Z positions
+    let extrusionDepth = settings.thickness;
+    let zPosition = baseOffset;
+
+    if (!settings.puzzleMode) {
+      // Stacked Mode: offset Z-position of each layer sequentially so colors stack on top of each other.
+      // Every layer gets equal thickness, or stacked sequentially up to total defined thickness.
+      const layerCount = colorsToProcess.length;
+      extrusionDepth = settings.thickness / layerCount;
+      zPosition = baseOffset + activeIdx * extrusionDepth;
+    }
+
+    const extrudeSettings = {
+      depth: extrusionDepth,
+      bevelEnabled: false,
+      steps: 1,
+    };
+
+    const geometry = new THREE.ExtrudeGeometry(shapes, extrudeSettings);
+
+    // Shift geometry vertically by zPosition along Z-axis
+    geometry.translate(0, 0, zPosition);
 
     const material = new THREE.MeshStandardMaterial({
       color: new THREE.Color(spec.hex),
       roughness: 0.6,
       metalness: 0.1,
-      side: THREE.DoubleSide
+      side: THREE.DoubleSide,
     });
 
     const mesh = new THREE.Mesh(geometry, material);
