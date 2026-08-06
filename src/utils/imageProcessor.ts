@@ -17,6 +17,9 @@ export interface ImageSettings {
   smartBackgroundRemoval: boolean; // perform flood-fill background removal
   noiseThreshold: number; // threshold in pixel count for island removal (connected components)
   edgeSmoothing: number; // threshold / tolerance for Douglas-Peucker contour simplification
+  outlineEnabled: boolean; // enable boundary outline
+  outlineWidthMM: number; // width of boundary outline in mm
+  outlineColor: string; // color of boundary outline (hex)
 }
 
 /**
@@ -268,6 +271,171 @@ export function getExcludedPixels(
   }
 
   return excluded;
+}
+
+/**
+ * Generates a binary mask of the color boundary outline.
+ * Returns a Uint8Array of size width * height where 1 indicates outline, 0 otherwise.
+ */
+export function getOutlineMask(
+  assignments: number[],
+  colors: ColorSpec[],
+  width: number,
+  height: number,
+  settings: ImageSettings
+): Uint8Array {
+  const outlineMask = new Uint8Array(width * height);
+  if (!settings.outlineEnabled || width === 0 || height === 0) {
+    return outlineMask;
+  }
+
+  const scaleX = settings.widthMM / width;
+  const scaleY = settings.heightMM / height;
+  const halfPixelMM = 0.5 * Math.min(scaleX, scaleY);
+
+  const excluded = getExcludedPixels(assignments, colors, width, height, settings.smartBackgroundRemoval);
+
+  // Initialize distance maps and sources
+  const outerDist = new Float32Array(width * height).fill(Infinity);
+  const outerSrcX = new Int16Array(width * height).fill(-1);
+  const outerSrcY = new Int16Array(width * height).fill(-1);
+
+  const internalDist = new Float32Array(width * height).fill(Infinity);
+  const internalSrcX = new Int16Array(width * height).fill(-1);
+  const internalSrcY = new Int16Array(width * height).fill(-1);
+
+  const queueOuter: number[] = [];
+  const queueInternal: number[] = [];
+
+  // Identify seeds
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = y * width + x;
+      if (excluded[idx] === 1) continue; // background/inactive pixel can't have outline inside it
+
+      const color = assignments[idx];
+
+      let isOuterSeed = false;
+      let isInternalSeed = false;
+
+      // Check 4-way neighbors to find boundaries
+      const neighbors = [
+        { nx: x + 1, ny: y },
+        { nx: x - 1, ny: y },
+        { nx: x, ny: y + 1 },
+        { nx: x, ny: y - 1 },
+      ];
+
+      for (const { nx, ny } of neighbors) {
+        if (nx < 0 || nx >= width || ny < 0 || ny >= height) {
+          isOuterSeed = true;
+        } else {
+          const nIdx = ny * width + nx;
+          if (excluded[nIdx] === 1) {
+            isOuterSeed = true;
+          } else if (assignments[nIdx] !== color) {
+            isInternalSeed = true;
+          }
+        }
+      }
+
+      if (isOuterSeed) {
+        outerDist[idx] = halfPixelMM;
+        outerSrcX[idx] = x;
+        outerSrcY[idx] = y;
+        queueOuter.push(idx);
+      }
+      if (isInternalSeed) {
+        internalDist[idx] = halfPixelMM;
+        internalSrcX[idx] = x;
+        internalSrcY[idx] = y;
+        queueInternal.push(idx);
+      }
+    }
+  }
+
+  const maxOuterWidth = settings.outlineWidthMM;
+  const maxInternalWidth = settings.outlineWidthMM / 2;
+
+  // BFS for outer boundaries
+  let headOuter = 0;
+  while (headOuter < queueOuter.length) {
+    const idx = queueOuter[headOuter++];
+    const cx = idx % width;
+    const cy = Math.floor(idx / width);
+    const sx = outerSrcX[idx];
+    const sy = outerSrcY[idx];
+
+    // Explore 8-way neighbors for smoother distance propagation
+    for (let dy = -1; dy <= 1; dy++) {
+      const ny = cy + dy;
+      if (ny < 0 || ny >= height) continue;
+      for (let dx = -1; dx <= 1; dx++) {
+        if (dx === 0 && dy === 0) continue;
+        const nx = cx + dx;
+        if (nx < 0 || nx >= width) continue;
+
+        const nIdx = ny * width + nx;
+        if (excluded[nIdx] === 1) continue;
+
+        // Calculate exact Euclidean physical distance from (nx, ny) to the source (sx, sy)
+        const pDx = (nx - sx) * scaleX;
+        const pDy = (ny - sy) * scaleY;
+        const newDist = Math.sqrt(pDx * pDx + pDy * pDy) + halfPixelMM;
+
+        if (newDist <= maxOuterWidth && newDist < outerDist[nIdx]) {
+          outerDist[nIdx] = newDist;
+          outerSrcX[nIdx] = sx;
+          outerSrcY[nIdx] = sy;
+          queueOuter.push(nIdx);
+        }
+      }
+    }
+  }
+
+  // BFS for internal boundaries
+  let headInternal = 0;
+  while (headInternal < queueInternal.length) {
+    const idx = queueInternal[headInternal++];
+    const cx = idx % width;
+    const cy = Math.floor(idx / width);
+    const sx = internalSrcX[idx];
+    const sy = internalSrcY[idx];
+
+    // Explore 8-way neighbors
+    for (let dy = -1; dy <= 1; dy++) {
+      const ny = cy + dy;
+      if (ny < 0 || ny >= height) continue;
+      for (let dx = -1; dx <= 1; dx++) {
+        if (dx === 0 && dy === 0) continue;
+        const nx = cx + dx;
+        if (nx < 0 || nx >= width) continue;
+
+        const nIdx = ny * width + nx;
+        if (excluded[nIdx] === 1) continue;
+
+        const pDx = (nx - sx) * scaleX;
+        const pDy = (ny - sy) * scaleY;
+        const newDist = Math.sqrt(pDx * pDx + pDy * pDy) + halfPixelMM;
+
+        if (newDist <= maxInternalWidth && newDist < internalDist[nIdx]) {
+          internalDist[nIdx] = newDist;
+          internalSrcX[nIdx] = sx;
+          internalSrcY[nIdx] = sy;
+          queueInternal.push(nIdx);
+        }
+      }
+    }
+  }
+
+  // Build the final combined outline mask
+  for (let i = 0; i < outlineMask.length; i++) {
+    if (excluded[i] === 0 && (outerDist[i] <= maxOuterWidth || internalDist[i] <= maxInternalWidth)) {
+      outlineMask[i] = 1;
+    }
+  }
+
+  return outlineMask;
 }
 
 /**

@@ -19,7 +19,8 @@ import {
   ImageSettings,
   hexToRgb,
   getExcludedPixels,
-  postProcessAssignments
+  postProcessAssignments,
+  getOutlineMask
 } from './utils/imageProcessor';
 import { generate3DModelGroup } from './utils/threeConverter';
 import { exportToBinarySTL, exportToMultiPart3MF } from './utils/exporters';
@@ -32,13 +33,16 @@ const DEFAULT_SETTINGS: ImageSettings = {
   basePlateEnabled: true,
   basePlateThickness: 0.8,
   puzzleMode: true,
-  resolution: 128, // Default 128px is a sweet spot for instant tracing & high detail
+  resolution: 1024, // High (1024px) is the default/recommended resolution
   widthMM: 100,
   heightMM: 100,
   aspectRatioLock: true,
   smartBackgroundRemoval: true,
   noiseThreshold: 10, // default 10 contiguous pixels
   edgeSmoothing: 1.0, // default 1.0px Douglas-Peucker tolerance
+  outlineEnabled: false, // color boundary outline off by default
+  outlineWidthMM: 0.8, // 0.8mm default setting (two standard 0.4mm passes)
+  outlineColor: '#000000', // black default outline color
 };
 
 // Quick preset palettes for user inspiration
@@ -303,28 +307,40 @@ export default function App() {
     const data = imgData.data;
 
     const excluded = getExcludedPixels(assignments, colors, imageWidth, imageHeight, settings.smartBackgroundRemoval);
+    const outlineMask = settings.outlineEnabled
+      ? getOutlineMask(assignments, colors, imageWidth, imageHeight, settings)
+      : null;
+
+    const outlineRgb = settings.outlineEnabled ? hexToRgb(settings.outlineColor) : { r: 0, g: 0, b: 0 };
 
     for (let i = 0; i < assignments.length; i++) {
-      const colorIdx = assignments[i];
-      const colorSpec = colors[colorIdx];
-
-      if (colorSpec && excluded[i] === 0) {
-        const rgb = hexToRgb(colorSpec.hex);
-        data[i * 4] = rgb.r;
-        data[i * 4 + 1] = rgb.g;
-        data[i * 4 + 2] = rgb.b;
+      if (outlineMask && outlineMask[i] === 1) {
+        data[i * 4] = outlineRgb.r;
+        data[i * 4 + 1] = outlineRgb.g;
+        data[i * 4 + 2] = outlineRgb.b;
         data[i * 4 + 3] = 255;
       } else {
-        // Transparent / Empty space if color is toggled off or excluded via flood-fill
-        data[i * 4] = 30;
-        data[i * 4 + 1] = 41;
-        data[i * 4 + 2] = 59;
-        data[i * 4 + 3] = 120; // dark dim background placeholder
+        const colorIdx = assignments[i];
+        const colorSpec = colors[colorIdx];
+
+        if (colorSpec && excluded[i] === 0) {
+          const rgb = hexToRgb(colorSpec.hex);
+          data[i * 4] = rgb.r;
+          data[i * 4 + 1] = rgb.g;
+          data[i * 4 + 2] = rgb.b;
+          data[i * 4 + 3] = 255;
+        } else {
+          // Transparent / Empty space if color is toggled off or excluded via flood-fill
+          data[i * 4] = 30;
+          data[i * 4 + 1] = 41;
+          data[i * 4 + 2] = 59;
+          data[i * 4 + 3] = 120; // dark dim background placeholder
+        }
       }
     }
 
     ctx.putImageData(imgData, 0, 0);
-  }, [assignments, colors, imageWidth, imageHeight, settings.smartBackgroundRemoval]);
+  }, [assignments, colors, imageWidth, imageHeight, settings]);
 
   // 4. Re-calculate the 3D Model Group whenever colors, settings, or assignments change
   useEffect(() => {
@@ -732,6 +748,91 @@ export default function App() {
             </section>
           )}
 
+          {/* Color Boundary Outline Settings Panel */}
+          {colors.length > 0 && (
+            <section className="bg-slate-900/50 border border-slate-800 rounded-xl p-5 shadow-sm flex flex-col gap-4">
+              <div className="flex items-center justify-between pb-2 border-b border-slate-800/80">
+                <h2 className="text-sm font-semibold text-slate-200 flex items-center gap-2">
+                  <Palette className="w-4 h-4 text-indigo-400" />
+                  Color Boundary Outline
+                </h2>
+                <button
+                  onClick={() => setSettings({ ...settings, outlineEnabled: !settings.outlineEnabled })}
+                  className={`w-9 h-5 rounded-full transition relative flex items-center ${
+                    settings.outlineEnabled ? 'bg-indigo-600' : 'bg-slate-800'
+                  }`}
+                >
+                  <span
+                    className={`w-3.5 h-3.5 bg-white rounded-full transition absolute ${
+                      settings.outlineEnabled ? 'left-4.5' : 'left-1'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {settings.outlineEnabled && (
+                <div className="flex flex-col gap-4 pt-1">
+                  {/* Outline Width Slider */}
+                  <div>
+                    <div className="flex items-center justify-between text-xs font-medium mb-1.5">
+                      <span className="text-slate-300">Outline Width (0.4 - 3.0 mm)</span>
+                      <span className="text-indigo-400 font-mono font-bold">{settings.outlineWidthMM.toFixed(1)} mm</span>
+                    </div>
+                    <input
+                      type="range"
+                      min="0.4"
+                      max="3.0"
+                      step="0.1"
+                      value={settings.outlineWidthMM}
+                      onChange={(e) => setSettings({ ...settings, outlineWidthMM: parseFloat(e.target.value) })}
+                      className="w-full h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-indigo-500"
+                    />
+                    <div className="flex justify-between text-[10px] text-slate-500 mt-1">
+                      <span>0.8mm (Recommended)</span>
+                      <span>3.0mm max</span>
+                    </div>
+                  </div>
+
+                  {/* Outline Color Selector */}
+                  <div className="flex items-center justify-between pt-1 border-t border-slate-800/50">
+                    <span className="text-xs text-slate-300">Outline Color</span>
+                    <div className="flex items-center gap-2">
+                      {/* Preset Swatches: Black, White, Dark Grey */}
+                      <div className="flex gap-1.5">
+                        {[
+                          { hex: '#000000', label: 'Black' },
+                          { hex: '#ffffff', label: 'White' },
+                          { hex: '#374151', label: 'Dark Grey' }
+                        ].map((preset) => (
+                          <button
+                            key={preset.hex}
+                            onClick={() => setSettings({ ...settings, outlineColor: preset.hex })}
+                            className={`w-5 h-5 rounded-md border transition-transform ${
+                              settings.outlineColor.toLowerCase() === preset.hex.toLowerCase()
+                                ? 'border-indigo-400 ring-2 ring-indigo-500/20 scale-110'
+                                : 'border-slate-700 hover:scale-105'
+                            }`}
+                            style={{ backgroundColor: preset.hex }}
+                            title={preset.label}
+                          />
+                        ))}
+                      </div>
+
+                      {/* Custom Color Picker */}
+                      <input
+                        type="color"
+                        value={settings.outlineColor}
+                        onChange={(e) => setSettings({ ...settings, outlineColor: e.target.value })}
+                        className="w-6 h-6 p-0 border-0 bg-transparent cursor-pointer rounded"
+                        title="Custom Color"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+            </section>
+          )}
+
           {/* Extrusion & Printing Parameters Slider Panel */}
           <section className="bg-slate-900/50 border border-slate-800 rounded-xl p-5 shadow-sm flex flex-col gap-5">
             <div className="flex items-center justify-between pb-2 border-b border-slate-800/80">
@@ -897,41 +998,35 @@ export default function App() {
               />
             </div>
 
-            {/* Target Resolution Toggle */}
+            {/* Processing Resolution Dropdown */}
             <div>
               <div className="flex items-center justify-between text-xs font-medium mb-1.5">
                 <span className="text-slate-300 flex items-center gap-1">
-                  Model Geometry Detail
-                  <span title="Max resolution of trace grid. Higher gives sharper details but takes slightly more triangles." className="cursor-help">
+                  Processing Resolution
+                  <span title="Controls the grid size used to trace the model. Higher resolution means crisper details but longer processing times." className="cursor-help">
                     <HelpCircle className="w-3.5 h-3.5 text-slate-500" />
                   </span>
                 </span>
-                <span className="text-emerald-400 font-semibold">
-                  {settings.resolution === 64 ? 'Low (64px)' :
-                   settings.resolution === 128 ? 'Medium (128px)' :
-                   settings.resolution === 256 ? 'High (256px)' : 'Ultra (512px)'}
+                <span className="text-emerald-400 font-semibold font-mono">
+                  {settings.resolution}px
                 </span>
               </div>
-              <div className="grid grid-cols-4 gap-1.5">
-                {[64, 128, 256, 512].map((res) => (
-                  <button
-                    key={res}
-                    onClick={() => {
-                      setSettings({ ...settings, resolution: res });
-                      if (originalImage) {
-                        processImage(originalImage, { ...settings, resolution: res });
-                      }
-                    }}
-                    className={`py-1 text-[11px] font-semibold border rounded-md transition ${
-                      settings.resolution === res
-                        ? 'bg-emerald-600/20 border-emerald-500 text-emerald-300'
-                        : 'bg-slate-950/40 border-slate-800 text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {res}px
-                  </button>
-                ))}
-              </div>
+              <select
+                value={settings.resolution}
+                onChange={(e) => {
+                  const res = parseInt(e.target.value);
+                  setSettings({ ...settings, resolution: res });
+                  if (originalImage) {
+                    processImage(originalImage, { ...settings, resolution: res });
+                  }
+                }}
+                className="w-full bg-slate-900 border border-slate-700 hover:border-slate-600 rounded-lg px-3 py-2 text-xs font-semibold text-slate-200 focus:outline-none focus:border-indigo-500 transition cursor-pointer"
+              >
+                <option value={256}>Draft (256px) - Fast preview</option>
+                <option value={512}>Standard (512px)</option>
+                <option value={1024}>High (1024px) - Default (Recommended)</option>
+                <option value={2048}>Ultra / Native (2048px) - Max crispness</option>
+              </select>
             </div>
 
             {/* Base Plate Segment Toggle */}
