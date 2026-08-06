@@ -15,6 +15,8 @@ export interface ImageSettings {
   heightMM: number;      // Y dimension in mm
   aspectRatioLock: boolean; // lock aspect ratio
   smartBackgroundRemoval: boolean; // perform flood-fill background removal
+  noiseThreshold: number; // threshold in pixel count for island removal (connected components)
+  edgeSmoothing: number; // threshold / tolerance for Douglas-Peucker contour simplification
 }
 
 /**
@@ -272,6 +274,144 @@ export function getExcludedPixels(
  * Greedily merges contiguous pixel runs into 2D rectangles to optimize the 3D model.
  * This is 100% watertight, avoids self-intersections, and produces highly efficient geometry.
  */
+/**
+ * Mode filter to clean up anti-aliasing artifacts on quantized color indices.
+ */
+export function applyModeFilter(assignments: number[], width: number, height: number): number[] {
+  const result = [...assignments];
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const counts: Record<number, number> = {};
+      let maxCount = 0;
+      let modeVal = assignments[y * width + x];
+
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = y + dy;
+        if (ny < 0 || ny >= height) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx;
+          if (nx < 0 || nx >= width) continue;
+          const val = assignments[ny * width + nx];
+          counts[val] = (counts[val] || 0) + 1;
+          if (counts[val] > maxCount) {
+            maxCount = counts[val];
+            modeVal = val;
+          }
+        }
+      }
+      result[y * width + x] = modeVal;
+    }
+  }
+  return result;
+}
+
+/**
+ * Connected Component Filtering (Island Removal) with 8-way connectivity
+ * and dominant boundary-neighbor reassignment.
+ */
+export function removeSmallIslands(
+  assignments: number[],
+  width: number,
+  height: number,
+  threshold: number
+): number[] {
+  if (threshold <= 0) return assignments;
+
+  const result = [...assignments];
+  const visited = new Uint8Array(width * height);
+
+  for (let i = 0; i < assignments.length; i++) {
+    if (visited[i] === 1) continue;
+
+    const color = result[i];
+    const componentIndices: number[] = [];
+    const queue: number[] = [i];
+    visited[i] = 1;
+    let head = 0;
+
+    // 1. BFS to gather the connected component (8-way)
+    while (head < queue.length) {
+      const idx = queue[head++];
+      componentIndices.push(idx);
+
+      const cx = idx % width;
+      const cy = Math.floor(idx / width);
+
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = cy + dy;
+        if (ny < 0 || ny >= height) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const nx = cx + dx;
+          if (nx < 0 || nx >= width) continue;
+
+          const nIdx = ny * width + nx;
+          if (visited[nIdx] === 0 && result[nIdx] === color) {
+            visited[nIdx] = 1;
+            queue.push(nIdx);
+          }
+        }
+      }
+    }
+
+    // 2. If component size is below threshold, find boundary neighbor colors and reassign
+    if (componentIndices.length < threshold) {
+      const componentSet = new Set(componentIndices);
+      const neighborColors: Record<number, number> = {};
+      let maxNeighborCount = 0;
+      let dominantNeighborColor = color;
+
+      for (const idx of componentIndices) {
+        const cx = idx % width;
+        const cy = Math.floor(idx / width);
+
+        for (let dy = -1; dy <= 1; dy++) {
+          const ny = cy + dy;
+          if (ny < 0 || ny >= height) continue;
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const nx = cx + dx;
+            if (nx < 0 || nx >= width) continue;
+
+            const nIdx = ny * width + nx;
+            if (!componentSet.has(nIdx)) {
+              const nColor = result[nIdx];
+              neighborColors[nColor] = (neighborColors[nColor] || 0) + 1;
+              if (neighborColors[nColor] > maxNeighborCount) {
+                maxNeighborCount = neighborColors[nColor];
+                dominantNeighborColor = nColor;
+              }
+            }
+          }
+        }
+      }
+
+      // Re-assign all pixels in this component
+      for (const idx of componentIndices) {
+        result[idx] = dominantNeighborColor;
+      }
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Combines Mode Filter and Island Removal algorithms.
+ */
+export function postProcessAssignments(
+  assignments: number[],
+  width: number,
+  height: number,
+  noiseThreshold: number
+): number[] {
+  let processed = applyModeFilter(assignments, width, height);
+  if (noiseThreshold > 0) {
+    processed = removeSmallIslands(processed, width, height, noiseThreshold);
+  }
+  return processed;
+}
+
 export interface QuantizedRect {
   x: number;
   y: number;
@@ -336,4 +476,224 @@ export function extractColorRectangles(
   }
 
   return rects;
+}
+
+interface Edge {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+/**
+ * Traces contours of a binary mask cell-by-cell.
+ * Returns outer contours (clockwise, signed area > 0) and holes (counterclockwise, signed area < 0).
+ */
+export function traceBinaryContours(
+  mask: Uint8Array,
+  width: number,
+  height: number
+): { points: { x: number; y: number }[] }[] {
+  const edges: Edge[] = [];
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (mask[y * width + x] === 1) {
+        // Top edge
+        if (y === 0 || mask[(y - 1) * width + x] === 0) {
+          edges.push({ x1: x, y1: y, x2: x + 1, y2: y });
+        }
+        // Right edge
+        if (x === width - 1 || mask[y * width + x + 1] === 0) {
+          edges.push({ x1: x + 1, y1: y, x2: x + 1, y2: y + 1 });
+        }
+        // Bottom edge
+        if (y === height - 1 || mask[(y + 1) * width + x] === 0) {
+          edges.push({ x1: x + 1, y1: y + 1, x2: x, y2: y + 1 });
+        }
+        // Left edge
+        if (x === 0 || mask[y * width + x - 1] === 0) {
+          edges.push({ x1: x, y1: y + 1, x2: x, y2: y });
+        }
+      }
+    }
+  }
+
+  if (edges.length === 0) return [];
+
+  // Map of start vertex -> list of outgoing edges
+  const startToEdges = new Map<string, Edge[]>();
+  for (const edge of edges) {
+    const key = `${edge.x1},${edge.y1}`;
+    if (!startToEdges.has(key)) {
+      startToEdges.set(key, []);
+    }
+    startToEdges.get(key)!.push(edge);
+  }
+
+  const visitedEdges = new Set<string>();
+  const getEdgeKey = (e: Edge) => `${e.x1},${e.y1}->${e.x2},${e.y2}`;
+
+  const contours: { points: { x: number; y: number }[] }[] = [];
+
+  for (const startEdge of edges) {
+    const startKey = getEdgeKey(startEdge);
+    if (visitedEdges.has(startKey)) continue;
+
+    const points: { x: number; y: number }[] = [];
+    points.push({ x: startEdge.x1, y: startEdge.y1 });
+
+    let currentEdge = startEdge;
+    visitedEdges.add(startKey);
+
+    while (true) {
+      points.push({ x: currentEdge.x2, y: currentEdge.y2 });
+
+      const nextKey = `${currentEdge.x2},${currentEdge.y2}`;
+      const candidates = startToEdges.get(nextKey) || [];
+
+      // Find an unvisited candidate
+      let nextEdge: Edge | null = null;
+      for (const cand of candidates) {
+        if (!visitedEdges.has(getEdgeKey(cand))) {
+          nextEdge = cand;
+          break;
+        }
+      }
+
+      if (nextEdge) {
+        visitedEdges.add(getEdgeKey(nextEdge));
+        currentEdge = nextEdge;
+      } else {
+        break; // Loop completed
+      }
+    }
+
+    // Ensure the contour is closed
+    if (points.length > 2) {
+      const pFirst = points[0];
+      const pLast = points[points.length - 1];
+      if (pFirst.x !== pLast.x || pFirst.y !== pLast.y) {
+        points.push({ x: pFirst.x, y: pFirst.y });
+      }
+      contours.push({ points });
+    }
+  }
+
+  return contours;
+}
+
+function getSqSegDist(
+  p: { x: number; y: number },
+  p1: { x: number; y: number },
+  p2: { x: number; y: number }
+): number {
+  let x = p1.x;
+  let y = p1.y;
+  let dx = p2.x - x;
+  let dy = p2.y - y;
+
+  if (dx !== 0 || dy !== 0) {
+    let t = ((p.x - x) * dx + (p.y - y) * dy) / (dx * dx + dy * dy);
+
+    if (t > 1) {
+      x = p2.x;
+      y = p2.y;
+    } else if (t > 0) {
+      x += dx * t;
+      y += dy * t;
+    }
+  }
+
+  dx = p.x - x;
+  dy = p.y - y;
+
+  return dx * dx + dy * dy;
+}
+
+function douglasPeucker(
+  points: { x: number; y: number }[],
+  sqTolerance: number
+): { x: number; y: number }[] {
+  const len = points.length;
+  if (len <= 2) return points;
+
+  const markers = new Uint8Array(len);
+  markers[0] = 1;
+  markers[len - 1] = 1;
+
+  function simplifyStep(start: number, end: number) {
+    if (end <= start + 1) return;
+
+    let maxSqDist = 0;
+    let index = -1;
+
+    for (let i = start + 1; i < end; i++) {
+      const sqDist = getSqSegDist(points[i], points[start], points[end]);
+      if (sqDist > maxSqDist) {
+        index = i;
+        maxSqDist = sqDist;
+      }
+    }
+
+    if (maxSqDist > sqTolerance) {
+      markers[index] = 1;
+      simplifyStep(start, index);
+      simplifyStep(index, end);
+    }
+  }
+
+  simplifyStep(0, len - 1);
+
+  const result: { x: number; y: number }[] = [];
+  for (let i = 0; i < len; i++) {
+    if (markers[i] === 1) {
+      result.push(points[i]);
+    }
+  }
+  return result;
+}
+
+/**
+ * Simplifies a closed polygon using the Douglas-Peucker algorithm.
+ */
+export function simplifyPolygon(
+  points: { x: number; y: number }[],
+  tolerance: number
+): { x: number; y: number }[] {
+  if (tolerance <= 0) return points;
+  return douglasPeucker(points, tolerance * tolerance);
+}
+
+/**
+ * Computes signed area of a closed polygon using Shoelace formula.
+ * Clockwise has area > 0; Counterclockwise (hole) has area < 0.
+ */
+export function getPolygonArea(points: { x: number; y: number }[]): number {
+  let area = 0;
+  const len = points.length;
+  for (let i = 0; i < len - 1; i++) {
+    area += (points[i].x * points[i + 1].y) - (points[i + 1].x * points[i].y);
+  }
+  return area / 2;
+}
+
+/**
+ * Point-in-polygon containment test using Ray Casting.
+ */
+export function isPointInPolygon(
+  p: { x: number; y: number },
+  polygon: { x: number; y: number }[]
+): boolean {
+  let inside = false;
+  const len = polygon.length;
+  for (let i = 0, j = len - 1; i < len; j = i++) {
+    const xi = polygon[i].x, yi = polygon[i].y;
+    const xj = polygon[j].x, yj = polygon[j].y;
+
+    const intersect = ((yi > p.y) !== (yj > p.y)) &&
+      (p.x < (xj - xi) * (p.y - yi) / (yj - yi) + xi);
+    if (intersect) inside = !inside;
+  }
+  return inside;
 }

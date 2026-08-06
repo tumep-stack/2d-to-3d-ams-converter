@@ -18,7 +18,8 @@ import {
   ColorSpec,
   ImageSettings,
   hexToRgb,
-  getExcludedPixels
+  getExcludedPixels,
+  postProcessAssignments
 } from './utils/imageProcessor';
 import { generate3DModelGroup } from './utils/threeConverter';
 import { exportToBinarySTL, exportToMultiPart3MF } from './utils/exporters';
@@ -36,6 +37,8 @@ const DEFAULT_SETTINGS: ImageSettings = {
   heightMM: 100,
   aspectRatioLock: true,
   smartBackgroundRemoval: true,
+  noiseThreshold: 10, // default 10 contiguous pixels
+  edgeSmoothing: 1.0, // default 1.0px Douglas-Peucker tolerance
 };
 
 // Quick preset palettes for user inspiration
@@ -51,6 +54,7 @@ export default function App() {
   const [originalImage, setOriginalImage] = useState<HTMLImageElement | null>(null);
   const [imageWidth, setImageWidth] = useState<number>(0);
   const [imageHeight, setImageHeight] = useState<number>(0);
+  const [rawAssignments, setRawAssignments] = useState<number[]>([]);
   const [assignments, setAssignments] = useState<number[]>([]);
   const [basePlateColor, setBasePlateColor] = useState<string>('#1e293b'); // Dark Slate default
 
@@ -64,6 +68,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<'3d' | '2d'>('3d');
   const [editingSwatchIndex, setEditingSwatchIndex] = useState<number | null>(null);
   const [dragActive, setDragActive] = useState<boolean>(false);
+  const [isPostProcessingOpen, setIsPostProcessingOpen] = useState<boolean>(true);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const quantizedCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -203,7 +208,7 @@ export default function App() {
         currentSettings.numColors
       );
 
-      setAssignments(pixelAssignments);
+      setRawAssignments(pixelAssignments);
       setColors(detectedColors.map((hex) => ({ hex, active: true })));
       setEditingSwatchIndex(null);
 
@@ -266,6 +271,21 @@ export default function App() {
       }));
     }
   };
+
+  // 2.5 Apply post-processing algorithms whenever raw assignments, noise threshold, width or height change
+  useEffect(() => {
+    if (rawAssignments.length === 0 || imageWidth === 0 || imageHeight === 0) {
+      setAssignments([]);
+      return;
+    }
+    const processed = postProcessAssignments(
+      rawAssignments,
+      imageWidth,
+      imageHeight,
+      settings.noiseThreshold
+    );
+    setAssignments(processed);
+  }, [rawAssignments, imageWidth, imageHeight, settings.noiseThreshold]);
 
   // 3. Render the quantized 2D canvas preview
   useEffect(() => {
@@ -527,6 +547,78 @@ export default function App() {
               <p className="text-sm font-semibold text-slate-200">Drag &amp; drop your image here, or browse</p>
               <p className="text-xs text-slate-500 mt-1">PNG, JPG, SVG up to 10MB (automatically downscaled for speed)</p>
             </div>
+          )}
+
+          {/* Post-Processing & Smoothing Sidebar Section */}
+          {colors.length > 0 && (
+            <section className="bg-slate-900/50 border border-slate-800 rounded-xl p-5 shadow-sm flex flex-col gap-4">
+              <button
+                onClick={() => setIsPostProcessingOpen(!isPostProcessingOpen)}
+                className="flex items-center justify-between w-full text-left"
+              >
+                <h2 className="text-sm font-semibold text-slate-200 flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-indigo-400" />
+                  Post-Processing &amp; Smoothing
+                </h2>
+                <span className="text-xs text-slate-400 font-mono">
+                  {isPostProcessingOpen ? '▼' : '▶'}
+                </span>
+              </button>
+
+              {isPostProcessingOpen && (
+                <div className="flex flex-col gap-4 pt-3 border-t border-slate-800/80">
+                  {/* Connected Component / Island Removal Threshold */}
+                  <div>
+                    <div className="flex items-center justify-between text-xs font-medium mb-1.5">
+                      <span className="text-slate-300 flex items-center gap-1">
+                        Noise Removal Threshold
+                        <span title="Filters out isolated color islands below this pixel count and assigns them to the dominant boundary color." className="cursor-help">
+                          <HelpCircle className="w-3.5 h-3.5 text-slate-500" />
+                        </span>
+                      </span>
+                      <span className="text-indigo-400 font-mono font-bold">{settings.noiseThreshold} px</span>
+                    </div>
+                    <input
+                      type="range"
+                      min="0"
+                      max="20"
+                      step="1"
+                      value={settings.noiseThreshold}
+                      onChange={(e) => setSettings({ ...settings, noiseThreshold: parseInt(e.target.value) })}
+                      className="w-full h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-indigo-500"
+                    />
+                    <span className="text-[10px] text-slate-500">
+                      0 = Disable filtering. Higher values remove more stray pixels.
+                    </span>
+                  </div>
+
+                  {/* Douglas-Peucker Contour Simplification Tolerance */}
+                  <div>
+                    <div className="flex items-center justify-between text-xs font-medium mb-1.5">
+                      <span className="text-slate-300 flex items-center gap-1">
+                        Edge Smoothing
+                        <span title="Controls Douglas-Peucker curve simplification tolerance. Higher values make paths smoother with fewer vertices." className="cursor-help">
+                          <HelpCircle className="w-3.5 h-3.5 text-slate-500" />
+                        </span>
+                      </span>
+                      <span className="text-emerald-400 font-mono font-bold">{settings.edgeSmoothing.toFixed(1)} px</span>
+                    </div>
+                    <input
+                      type="range"
+                      min="0.0"
+                      max="5.0"
+                      step="0.1"
+                      value={settings.edgeSmoothing}
+                      onChange={(e) => setSettings({ ...settings, edgeSmoothing: parseFloat(e.target.value) })}
+                      className="w-full h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-emerald-500"
+                    />
+                    <span className="text-[10px] text-slate-500">
+                      0.0 = Pixel-perfect tracing. Higher values produce smoother paths.
+                    </span>
+                  </div>
+                </div>
+              )}
+            </section>
           )}
 
           {/* Color Palette Panel */}
