@@ -11,6 +11,10 @@ export interface ImageSettings {
   basePlateThickness: number;
   puzzleMode: boolean; // true = puzzle mode (flush), false = stacked mode (layered heights)
   resolution: number; // max dimension (64, 128, 256, 512)
+  widthMM: number;       // X dimension in mm
+  heightMM: number;      // Y dimension in mm
+  aspectRatioLock: boolean; // lock aspect ratio
+  smartBackgroundRemoval: boolean; // perform flood-fill background removal
 }
 
 /**
@@ -180,6 +184,92 @@ export function quantizeColors(
 }
 
 /**
+ * Smart Background Removal using 4-way contiguous border-based flood fill.
+ * Returns a mask where 1 indicates an excluded/background pixel and 0 is kept.
+ */
+export function getExcludedPixels(
+  assignments: number[],
+  colors: ColorSpec[],
+  width: number,
+  height: number,
+  smartBackgroundRemoval: boolean
+): Uint8Array {
+  const excluded = new Uint8Array(width * height);
+
+  if (!smartBackgroundRemoval) {
+    // Original global color exclusion logic:
+    // If a color is not active, all its pixels are excluded.
+    for (let i = 0; i < assignments.length; i++) {
+      const colorIdx = assignments[i];
+      if (colorIdx >= 0 && colorIdx < colors.length) {
+        if (!colors[colorIdx].active) {
+          excluded[i] = 1;
+        }
+      }
+    }
+    return excluded;
+  }
+
+  const visited = new Uint8Array(width * height);
+  const queue: number[] = [];
+
+  const pushIfInactiveBorder = (x: number, y: number) => {
+    const idx = y * width + x;
+    if (idx >= 0 && idx < assignments.length && visited[idx] === 0) {
+      const colorIdx = assignments[idx];
+      if (colorIdx >= 0 && colorIdx < colors.length && !colors[colorIdx].active) {
+        visited[idx] = 1;
+        excluded[idx] = 1;
+        queue.push(idx);
+      }
+    }
+  };
+
+  // Check top and bottom edges
+  for (let x = 0; x < width; x++) {
+    pushIfInactiveBorder(x, 0);
+    pushIfInactiveBorder(x, height - 1);
+  }
+  // Check left and right edges
+  for (let y = 0; y < height; y++) {
+    pushIfInactiveBorder(0, y);
+    pushIfInactiveBorder(width - 1, y);
+  }
+
+  // BFS flood-fill (4-way connectivity)
+  let head = 0;
+  while (head < queue.length) {
+    const idx = queue[head++];
+    const x = idx % width;
+    const y = Math.floor(idx / width);
+    const colorIdx = assignments[idx];
+
+    const neighbors = [
+      { nx: x + 1, ny: y },
+      { nx: x - 1, ny: y },
+      { nx: x, ny: y + 1 },
+      { nx: x, ny: y - 1 },
+    ];
+
+    for (const { nx, ny } of neighbors) {
+      if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
+        const nIdx = ny * width + nx;
+        if (visited[nIdx] === 0) {
+          const nColorIdx = assignments[nIdx];
+          if (nColorIdx === colorIdx) {
+            visited[nIdx] = 1;
+            excluded[nIdx] = 1;
+            queue.push(nIdx);
+          }
+        }
+      }
+    }
+  }
+
+  return excluded;
+}
+
+/**
  * Greedily merges contiguous pixel runs into 2D rectangles to optimize the 3D model.
  * This is 100% watertight, avoids self-intersections, and produces highly efficient geometry.
  */
@@ -194,7 +284,8 @@ export function extractColorRectangles(
   assignments: number[],
   targetColorIndex: number,
   width: number,
-  height: number
+  height: number,
+  excluded?: Uint8Array
 ): QuantizedRect[] {
   const visited = new Uint8Array(width * height);
   const rects: QuantizedRect[] = [];
@@ -202,12 +293,14 @@ export function extractColorRectangles(
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
       const idx = y * width + x;
-      if (assignments[idx] === targetColorIndex && visited[idx] === 0) {
+      const isTarget = assignments[idx] === targetColorIndex && (!excluded || excluded[idx] === 0);
+      if (isTarget && visited[idx] === 0) {
         // Find maximum width of active sequence in this row
         let w = 0;
         while (
           x + w < width &&
           assignments[y * width + (x + w)] === targetColorIndex &&
+          (!excluded || excluded[y * width + (x + w)] === 0) &&
           visited[y * width + (x + w)] === 0
         ) {
           w++;
@@ -220,7 +313,8 @@ export function extractColorRectangles(
           // Check if all pixels in the row segment [x, x + w - 1] at row y + h are valid
           for (let k = 0; k < w; k++) {
             const checkIdx = (y + h) * width + (x + k);
-            if (assignments[checkIdx] !== targetColorIndex || visited[checkIdx] !== 0) {
+            const isNTarget = assignments[checkIdx] === targetColorIndex && (!excluded || excluded[checkIdx] === 0);
+            if (!isNTarget || visited[checkIdx] !== 0) {
               canExpand = false;
               break;
             }

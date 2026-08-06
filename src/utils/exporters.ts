@@ -35,7 +35,7 @@ export function exportToBinarySTL(meshes: { mesh: THREE.Mesh; name: string }[]):
   const view = new DataView(buffer);
 
   // 1. Write Header (80 bytes empty or descriptive)
-  const headerText = "STL exported from AMS Multi-Color 2D-to-3D Generator";
+  const headerText = "STL exported from Multi-Color 2D-to-3D Generator";
   for (let i = 0; i < Math.min(headerText.length, 80); i++) {
     view.setUint8(i, headerText.charCodeAt(i));
   }
@@ -145,7 +145,7 @@ export function exportToBinarySTL(meshes: { mesh: THREE.Mesh; name: string }[]):
 /**
  * Generates a production-ready, fully functional multi-part 3MF package.
  * This ZIP container includes XML files specifying color metadata and separate meshes
- * that sit under a single 3D object components group, fully readable by Bambu Studio and OrcaSlicer.
+ * that sit under a single 3D object components group, fully readable by OrcaSlicer, PrusaSlicer, and other compatible slicers.
  */
 export async function exportToMultiPart3MF(
   meshes: { mesh: THREE.Mesh; hex: string; name: string }[]
@@ -170,7 +170,7 @@ export async function exportToMultiPart3MF(
   // 3. 3D/3dmodel.model (Core model logic and resources)
   let modelXml = `<?xml version="1.0" encoding="UTF-8"?>
 <model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06">
-  <metadata name="Application">AMS Multi-Color 2D-to-3D Generator</metadata>
+  <metadata name="Application">Multi-Color 2D-to-3D Generator</metadata>
   <resources>
     <basematerials id="1">
 `;

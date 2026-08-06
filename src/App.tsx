@@ -17,7 +17,8 @@ import {
   quantizeColors,
   ColorSpec,
   ImageSettings,
-  hexToRgb
+  hexToRgb,
+  getExcludedPixels
 } from './utils/imageProcessor';
 import { generate3DModelGroup } from './utils/threeConverter';
 import { exportToBinarySTL, exportToMultiPart3MF } from './utils/exporters';
@@ -31,6 +32,10 @@ const DEFAULT_SETTINGS: ImageSettings = {
   basePlateThickness: 0.8,
   puzzleMode: true,
   resolution: 128, // Default 128px is a sweet spot for instant tracing & high detail
+  widthMM: 100,
+  heightMM: 100,
+  aspectRatioLock: true,
+  smartBackgroundRemoval: true,
 };
 
 // Quick preset palettes for user inspiration
@@ -146,13 +151,17 @@ export default function App() {
     const img = new Image();
     img.onload = () => {
       setOriginalImage(img);
-      processImage(img, DEFAULT_SETTINGS);
+      processImage(img, DEFAULT_SETTINGS, true);
     };
     img.src = canvas.toDataURL();
   };
 
   // 2. High-performance Image Quantization processing
-  const processImage = async (img: HTMLImageElement, currentSettings: ImageSettings) => {
+  const processImage = async (
+    img: HTMLImageElement,
+    currentSettings: ImageSettings,
+    resetDimensions: boolean = false
+  ) => {
     setLoading(true);
     setLoadingMessage('Downscaling & segmenting image colors...');
 
@@ -197,11 +206,64 @@ export default function App() {
       setAssignments(pixelAssignments);
       setColors(detectedColors.map((hex) => ({ hex, active: true })));
       setEditingSwatchIndex(null);
+
+      if (resetDimensions) {
+        let defaultWidthMM = 100;
+        let defaultHeightMM = 100;
+        if (img.width > img.height) {
+          defaultHeightMM = Math.round((img.height * 100.0 / img.width) * 10) / 10;
+        } else {
+          defaultWidthMM = Math.round((img.width * 100.0 / img.height) * 10) / 10;
+        }
+        setSettings((prev) => ({
+          ...prev,
+          widthMM: defaultWidthMM,
+          heightMM: defaultHeightMM,
+        }));
+      }
     } catch (err) {
       console.error(err);
       alert('Error processing image. Please try another file.');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleWidthChange = (val: number) => {
+    const clampedWidth = Math.max(10, Math.min(300, val));
+    if (settings.aspectRatioLock) {
+      const imgRatio = originalImage ? (originalImage.width / originalImage.height) : 1.0;
+      const proportionalHeight = Math.round((clampedWidth / imgRatio) * 10) / 10;
+      const clampedHeight = Math.max(10, Math.min(300, proportionalHeight));
+      setSettings(prev => ({
+        ...prev,
+        widthMM: clampedWidth,
+        heightMM: clampedHeight,
+      }));
+    } else {
+      setSettings(prev => ({
+        ...prev,
+        widthMM: clampedWidth,
+      }));
+    }
+  };
+
+  const handleHeightChange = (val: number) => {
+    const clampedHeight = Math.max(10, Math.min(300, val));
+    if (settings.aspectRatioLock) {
+      const imgRatio = originalImage ? (originalImage.width / originalImage.height) : 1.0;
+      const proportionalWidth = Math.round((clampedHeight * imgRatio) * 10) / 10;
+      const clampedWidth = Math.max(10, Math.min(300, proportionalWidth));
+      setSettings(prev => ({
+        ...prev,
+        widthMM: clampedWidth,
+        heightMM: clampedHeight,
+      }));
+    } else {
+      setSettings(prev => ({
+        ...prev,
+        heightMM: clampedHeight,
+      }));
     }
   };
 
@@ -220,18 +282,20 @@ export default function App() {
     const imgData = ctx.createImageData(imageWidth, imageHeight);
     const data = imgData.data;
 
+    const excluded = getExcludedPixels(assignments, colors, imageWidth, imageHeight, settings.smartBackgroundRemoval);
+
     for (let i = 0; i < assignments.length; i++) {
       const colorIdx = assignments[i];
       const colorSpec = colors[colorIdx];
 
-      if (colorSpec && colorSpec.active) {
+      if (colorSpec && excluded[i] === 0) {
         const rgb = hexToRgb(colorSpec.hex);
         data[i * 4] = rgb.r;
         data[i * 4 + 1] = rgb.g;
         data[i * 4 + 2] = rgb.b;
         data[i * 4 + 3] = 255;
       } else {
-        // Transparent / Empty space if color is toggled off
+        // Transparent / Empty space if color is toggled off or excluded via flood-fill
         data[i * 4] = 30;
         data[i * 4 + 1] = 41;
         data[i * 4 + 2] = 59;
@@ -240,7 +304,7 @@ export default function App() {
     }
 
     ctx.putImageData(imgData, 0, 0);
-  }, [assignments, colors, imageWidth, imageHeight]);
+  }, [assignments, colors, imageWidth, imageHeight, settings.smartBackgroundRemoval]);
 
   // 4. Re-calculate the 3D Model Group whenever colors, settings, or assignments change
   useEffect(() => {
@@ -281,7 +345,7 @@ export default function App() {
         const img = new Image();
         img.onload = () => {
           setOriginalImage(img);
-          processImage(img, settings);
+          processImage(img, settings, true);
         };
         img.src = event.target.result as string;
       }
@@ -340,7 +404,7 @@ export default function App() {
     if (modelMeshes.length === 0) return;
 
     setLoading(true);
-    setLoadingMessage('Generating Bambu multi-part 3MF package...');
+    setLoadingMessage('Generating multi-material 3MF package...');
 
     try {
       const blob = await exportToMultiPart3MF(modelMeshes);
@@ -383,7 +447,7 @@ export default function App() {
 
     // In stacked mode, the number of filament change events (filament swaps) is typically: active color count - 1
     // In puzzle mode, unless printed as single parts and assembled, filament is swapped at each layer height boundary if printed on the same bed,
-    // which Bambu AMS does automatically!
+    // which multi-material units do automatically!
     const activeSwaps = settings.puzzleMode
       ? activeMeshes.length > 1 ? (totalLayers * (activeMeshes.length - 1)) : 0
       : activeMeshes.length - 1;
@@ -408,9 +472,9 @@ export default function App() {
           </div>
           <div>
             <h1 className="text-lg font-bold tracking-tight bg-gradient-to-r from-indigo-400 via-cyan-400 to-emerald-400 bg-clip-text text-transparent">
-              Bambu 2D to 3D Multi-Color Generator
+              Multi-Color 2D-to-3D Generator
             </h1>
-            <p className="text-xs text-slate-400">Production-Ready AMS STL &amp; Multi-Part 3MF Exporter</p>
+            <p className="text-xs text-slate-400">Production-Ready Multi-Material STL &amp; Multi-Part 3MF Exporter</p>
           </div>
         </div>
 
@@ -471,9 +535,29 @@ export default function App() {
               <div className="flex items-center justify-between mb-4 pb-2 border-b border-slate-800/80">
                 <h2 className="text-sm font-semibold text-slate-200 flex items-center gap-2">
                   <Palette className="w-4 h-4 text-cyan-400" />
-                  AMS Palette Customization
+                  Color Palette Customization
                 </h2>
                 <span className="text-xs text-slate-500">Click swatch to override color</span>
+              </div>
+
+              {/* Smart Background Removal Toggle */}
+              <div className="mb-4 p-3 bg-slate-950/60 rounded-xl border border-slate-800 flex items-center justify-between">
+                <div className="flex flex-col">
+                  <span className="text-xs font-semibold text-slate-200">Smart Background Removal</span>
+                  <span className="text-[10px] text-slate-400">Flood-fill background from edges to keep inner details of same color</span>
+                </div>
+                <button
+                  onClick={() => setSettings({ ...settings, smartBackgroundRemoval: !settings.smartBackgroundRemoval })}
+                  className={`w-9 h-5 rounded-full transition relative flex items-center ${
+                    settings.smartBackgroundRemoval ? 'bg-indigo-600' : 'bg-slate-800'
+                  }`}
+                >
+                  <span
+                    className={`w-3.5 h-3.5 bg-white rounded-full transition absolute ${
+                      settings.smartBackgroundRemoval ? 'left-4.5' : 'left-1'
+                    }`}
+                  />
+                </button>
               </div>
 
               {/* Color Swatches Grid */}
@@ -512,7 +596,7 @@ export default function App() {
                       </div>
                     </div>
                     <div className="text-[10px] text-slate-400 mt-2 font-mono text-center flex items-center justify-center gap-1">
-                      <span>AMS Slot {idx + 1}:</span>
+                      <span>Color Slot {idx + 1}:</span>
                       <span className="font-semibold uppercase text-slate-300">{colorSpec.hex}</span>
                     </div>
 
@@ -575,7 +659,7 @@ export default function App() {
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                Puzzle (Flush AMS)
+                Puzzle (Flush Multi-Color)
               </button>
               <button
                 onClick={() => setSettings({ ...settings, puzzleMode: false })}
@@ -587,6 +671,93 @@ export default function App() {
               >
                 Stacked Layers
               </button>
+            </div>
+
+            {/* X & Y Dimensions with Aspect Ratio Lock */}
+            <div className="p-3.5 bg-slate-950/60 rounded-xl border border-slate-800 flex flex-col gap-4">
+              <div className="flex items-center justify-between pb-1.5 border-b border-slate-800/50">
+                <span className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+                  <Box className="w-4 h-4 text-indigo-400" />
+                  Dimensions (Millimeters)
+                </span>
+
+                {/* Aspect Ratio Lock Toggle */}
+                <button
+                  onClick={() => setSettings({ ...settings, aspectRatioLock: !settings.aspectRatioLock })}
+                  className={`flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold transition border ${
+                    settings.aspectRatioLock
+                      ? 'bg-indigo-600/15 border-indigo-500/30 text-indigo-300'
+                      : 'bg-slate-900 border-slate-800 text-slate-400'
+                  }`}
+                  title="Lock Aspect Ratio"
+                >
+                  {settings.aspectRatioLock ? (
+                    <>
+                      <Check className="w-3 h-3" /> Lock Aspect Ratio (ON)
+                    </>
+                  ) : (
+                    <>
+                      <X className="w-3 h-3" /> Lock Aspect Ratio (OFF)
+                    </>
+                  )}
+                </button>
+              </div>
+
+              {/* X Dimension Control */}
+              <div>
+                <div className="flex items-center justify-between text-xs font-medium mb-1.5">
+                  <span className="text-slate-300">Width (X-Axis)</span>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      min="10"
+                      max="300"
+                      step="0.1"
+                      value={settings.widthMM}
+                      onChange={(e) => handleWidthChange(parseFloat(e.target.value) || 10)}
+                      className="w-16 bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-right font-mono text-xs text-indigo-400 font-bold focus:outline-none focus:border-indigo-500"
+                    />
+                    <span className="text-slate-400 text-[10px] font-mono">mm</span>
+                  </div>
+                </div>
+                <input
+                  type="range"
+                  min="10"
+                  max="300"
+                  step="1"
+                  value={settings.widthMM}
+                  onChange={(e) => handleWidthChange(parseFloat(e.target.value))}
+                  className="w-full h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-indigo-500"
+                />
+              </div>
+
+              {/* Y Dimension Control */}
+              <div>
+                <div className="flex items-center justify-between text-xs font-medium mb-1.5">
+                  <span className="text-slate-300">Height (Y-Axis)</span>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      min="10"
+                      max="300"
+                      step="0.1"
+                      value={settings.heightMM}
+                      onChange={(e) => handleHeightChange(parseFloat(e.target.value) || 10)}
+                      className="w-16 bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-right font-mono text-xs text-indigo-400 font-bold focus:outline-none focus:border-indigo-500"
+                    />
+                    <span className="text-slate-400 text-[10px] font-mono">mm</span>
+                  </div>
+                </div>
+                <input
+                  type="range"
+                  min="10"
+                  max="300"
+                  step="1"
+                  value={settings.heightMM}
+                  onChange={(e) => handleHeightChange(parseFloat(e.target.value))}
+                  className="w-full h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-indigo-500"
+                />
+              </div>
             </div>
 
             {/* Thickness Slider */}
@@ -772,7 +943,7 @@ export default function App() {
               </div>
               <div className="p-2.5 bg-slate-950/40 rounded-lg border border-slate-850">
                 <div className="text-sm font-bold text-slate-100">{printingStats.swaps}</div>
-                <div className="text-[10px] text-slate-500 uppercase mt-0.5">AMS Color Swaps</div>
+                <div className="text-[10px] text-slate-500 uppercase mt-0.5">Material Swaps</div>
               </div>
               <div className="p-2.5 bg-slate-950/40 rounded-lg border border-slate-850">
                 <div className="text-sm font-bold text-slate-100">{printingStats.totalParts}</div>
@@ -780,7 +951,7 @@ export default function App() {
               </div>
             </div>
             <p className="text-[10px] text-slate-500 mt-3.5 leading-relaxed text-center">
-              * AMS swaps count assumes a single bed model print. Always review actual multi-part coordinates in Bambu Studio / OrcaSlicer before slicing.
+              * Material swaps count assumes a single bed model print. Always review actual multi-part coordinates in compatible 3D slicers (e.g. OrcaSlicer, PrusaSlicer, etc.) before slicing.
             </p>
           </section>
         </div>
@@ -832,10 +1003,10 @@ export default function App() {
                 onClick={download3MF}
                 disabled={modelMeshes.length === 0}
                 className="flex items-center gap-1.5 px-4 py-1.5 bg-indigo-600 hover:bg-indigo-500 active:bg-indigo-650 disabled:opacity-50 text-white rounded-lg text-xs font-bold transition shadow-md shadow-indigo-600/10"
-                title="Download full multi-part model package directly readable by Bambu Studio / OrcaSlicer with correct AMS mapping"
+                title="Download full multi-part model package directly readable by OrcaSlicer, PrusaSlicer, and other compatible 3D slicers"
               >
                 <Download className="w-3.5 h-3.5" />
-                Bambu Multi-Part 3MF
+                Multi-Material 3MF
               </button>
             </div>
           </div>
@@ -867,7 +1038,7 @@ export default function App() {
 
       {/* 3. Footer */}
       <footer className="py-4 border-t border-slate-800/60 bg-slate-900/10 text-center text-xs text-slate-500">
-        <p>© 2025 Bambu Lab AMS 3D Model Constructor. Built with standalone Three.js and high-performance Web-optimized greedy grid meshing.</p>
+        <p>© 2025 Multi-Color 2D-to-3D Generator. Built with standalone Three.js and high-performance Web-optimized greedy grid meshing.</p>
       </footer>
 
     </div>

@@ -77,7 +77,7 @@ export default function ThreeCanvas({ modelGroup }: ThreeCanvasProps) {
     scene.add(dirLight2);
 
     // 6. Setup Helpers (Print Bed Visualizer)
-    // 256mm x 256mm is the standard Bambu Lab X1C/P1S/A1 build plate size!
+    // 256mm x 256mm is the standard build plate size!
     const bedSize = 256;
     const gridHelper = new THREE.GridHelper(bedSize, 32, 0x475569, 0x334155);
     gridHelper.rotation.x = Math.PI / 2; // lie flat on X-Y plane
@@ -153,7 +153,7 @@ export default function ThreeCanvas({ modelGroup }: ThreeCanvasProps) {
     <div className="relative w-full h-full min-h-[450px]">
       <div ref={containerRef} className="w-full h-full rounded-xl overflow-hidden shadow-inner border border-slate-750" />
       <div className="absolute bottom-4 right-4 bg-slate-900/80 backdrop-blur-md px-3 py-1.5 rounded-md text-xs border border-slate-700 text-slate-300 pointer-events-none select-none flex flex-col gap-0.5">
-        <span className="font-semibold text-slate-100 text-center">Bambu Bed Size View</span>
+        <span className="font-semibold text-slate-100 text-center">Standard Build Plate View</span>
         <span>Grid: 256mm × 256mm</span>
         <span>Orbit: Left Mouse drag</span>
         <span>Pan: Right Mouse drag</span>
