@@ -196,72 +196,71 @@ export function getExcludedPixels(
 ): Uint8Array {
   const excluded = new Uint8Array(width * height);
 
-  if (!smartBackgroundRemoval) {
-    // Original global color exclusion logic:
-    // If a color is not active, all its pixels are excluded.
-    for (let i = 0; i < assignments.length; i++) {
-      const colorIdx = assignments[i];
-      if (colorIdx >= 0 && colorIdx < colors.length) {
-        if (!colors[colorIdx].active) {
-          excluded[i] = 1;
+  // 1. If smart background removal is enabled, run the border flood-fill first
+  if (smartBackgroundRemoval && width > 0 && height > 0) {
+    const visited = new Uint8Array(width * height);
+    const queue: number[] = [];
+
+    // The background color is defined by the pixel at (0,0)
+    const bgColorIdx = assignments[0];
+
+    const pushIfBgBorder = (x: number, y: number) => {
+      const idx = y * width + x;
+      if (idx >= 0 && idx < assignments.length && visited[idx] === 0) {
+        if (assignments[idx] === bgColorIdx) {
+          visited[idx] = 1;
+          excluded[idx] = 1;
+          queue.push(idx);
         }
       }
+    };
+
+    // Check top and bottom edges
+    for (let x = 0; x < width; x++) {
+      pushIfBgBorder(x, 0);
+      pushIfBgBorder(x, height - 1);
     }
-    return excluded;
-  }
-
-  const visited = new Uint8Array(width * height);
-  const queue: number[] = [];
-
-  const pushIfInactiveBorder = (x: number, y: number) => {
-    const idx = y * width + x;
-    if (idx >= 0 && idx < assignments.length && visited[idx] === 0) {
-      const colorIdx = assignments[idx];
-      if (colorIdx >= 0 && colorIdx < colors.length && !colors[colorIdx].active) {
-        visited[idx] = 1;
-        excluded[idx] = 1;
-        queue.push(idx);
-      }
+    // Check left and right edges
+    for (let y = 0; y < height; y++) {
+      pushIfBgBorder(0, y);
+      pushIfBgBorder(width - 1, y);
     }
-  };
 
-  // Check top and bottom edges
-  for (let x = 0; x < width; x++) {
-    pushIfInactiveBorder(x, 0);
-    pushIfInactiveBorder(x, height - 1);
-  }
-  // Check left and right edges
-  for (let y = 0; y < height; y++) {
-    pushIfInactiveBorder(0, y);
-    pushIfInactiveBorder(width - 1, y);
-  }
+    // BFS flood-fill (4-way connectivity) for background color
+    let head = 0;
+    while (head < queue.length) {
+      const idx = queue[head++];
+      const x = idx % width;
+      const y = Math.floor(idx / width);
 
-  // BFS flood-fill (4-way connectivity)
-  let head = 0;
-  while (head < queue.length) {
-    const idx = queue[head++];
-    const x = idx % width;
-    const y = Math.floor(idx / width);
-    const colorIdx = assignments[idx];
+      const neighbors = [
+        { nx: x + 1, ny: y },
+        { nx: x - 1, ny: y },
+        { nx: x, ny: y + 1 },
+        { nx: x, ny: y - 1 },
+      ];
 
-    const neighbors = [
-      { nx: x + 1, ny: y },
-      { nx: x - 1, ny: y },
-      { nx: x, ny: y + 1 },
-      { nx: x, ny: y - 1 },
-    ];
-
-    for (const { nx, ny } of neighbors) {
-      if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
-        const nIdx = ny * width + nx;
-        if (visited[nIdx] === 0) {
-          const nColorIdx = assignments[nIdx];
-          if (nColorIdx === colorIdx) {
-            visited[nIdx] = 1;
-            excluded[nIdx] = 1;
-            queue.push(nIdx);
+      for (const { nx, ny } of neighbors) {
+        if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
+          const nIdx = ny * width + nx;
+          if (visited[nIdx] === 0) {
+            if (assignments[nIdx] === bgColorIdx) {
+              visited[nIdx] = 1;
+              excluded[nIdx] = 1;
+              queue.push(nIdx);
+            }
           }
         }
+      }
+    }
+  }
+
+  // 2. Next, apply manual inactive color overrides to all remaining pixels of inactive color slots
+  for (let i = 0; i < assignments.length; i++) {
+    const colorIdx = assignments[i];
+    if (colorIdx >= 0 && colorIdx < colors.length) {
+      if (!colors[colorIdx].active) {
+        excluded[i] = 1;
       }
     }
   }
