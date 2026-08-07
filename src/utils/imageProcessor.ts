@@ -7,8 +7,6 @@ export interface ImageSettings {
   numColors: number;
   thickness: number;
   layerHeight: number;
-  basePlateEnabled: boolean;
-  basePlateThickness: number;
   puzzleMode: boolean; // true = puzzle mode (flush), false = stacked mode (layered heights)
   resolution: number; // max dimension (64, 128, 256, 512)
   widthMM: number;       // X dimension in mm
@@ -20,6 +18,10 @@ export interface ImageSettings {
   outlineEnabled: boolean; // enable boundary outline
   outlineWidthMM: number; // width of boundary outline in mm
   outlineColor: string; // color of boundary outline (hex)
+  keyringEnabled: boolean; // enable keyring hole generator
+  keyringDiameter: number; // diameter of keyring hole in mm
+  keyringX: number; // X position of keyring hole in mm
+  keyringY: number; // Y position of keyring hole in mm
 }
 
 /**
@@ -277,12 +279,98 @@ export function getExcludedPixels(
  * Generates a binary mask of the color boundary outline.
  * Returns a Uint8Array of size width * height where 1 indicates outline, 0 otherwise.
  */
+export function getNearestActiveColorIndex(
+  assignments: number[],
+  colors: ColorSpec[],
+  width: number,
+  height: number,
+  settings: ImageSettings,
+  excluded: Uint8Array
+): number {
+  const scaleX = settings.widthMM / width;
+  const scaleY = settings.heightMM / height;
+
+  let nearestColorIdx = -1;
+  let minDist = Infinity;
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = y * width + x;
+      if (excluded[idx] === 0) {
+        const px_mm = (x - width / 2) * scaleX;
+        const py_mm = -(y - height / 2) * scaleY;
+        const dx = px_mm - settings.keyringX;
+        const dy = py_mm - settings.keyringY;
+        const dist = dx * dx + dy * dy;
+        if (dist < minDist) {
+          minDist = dist;
+          nearestColorIdx = assignments[idx];
+        }
+      }
+    }
+  }
+
+  if (nearestColorIdx === -1) {
+    nearestColorIdx = colors.findIndex(c => c.active);
+  }
+  if (nearestColorIdx === -1) {
+    nearestColorIdx = 0;
+  }
+
+  return nearestColorIdx;
+}
+
+export function applyKeyringToPixels(
+  assignments: number[],
+  colors: ColorSpec[],
+  width: number,
+  height: number,
+  settings: ImageSettings,
+  excluded: Uint8Array
+): { modifiedAssignments: number[]; modifiedExcluded: Uint8Array; nearestColorIdx: number } {
+  const modifiedAssignments = [...assignments];
+  const modifiedExcluded = new Uint8Array(excluded);
+
+  if (!settings.keyringEnabled) {
+    return { modifiedAssignments, modifiedExcluded, nearestColorIdx: 0 };
+  }
+
+  const scaleX = settings.widthMM / width;
+  const scaleY = settings.heightMM / height;
+
+  const nearestColorIdx = getNearestActiveColorIndex(assignments, colors, width, height, settings, excluded);
+
+  const r = settings.keyringDiameter / 2;
+  const R = r + 0.8;
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = y * width + x;
+      const px_mm = (x - width / 2) * scaleX;
+      const py_mm = -(y - height / 2) * scaleY;
+      const dx = px_mm - settings.keyringX;
+      const dy = py_mm - settings.keyringY;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+
+      if (dist <= r) {
+        modifiedExcluded[idx] = 1;
+      } else if (dist <= R) {
+        modifiedExcluded[idx] = 0;
+        modifiedAssignments[idx] = nearestColorIdx;
+      }
+    }
+  }
+
+  return { modifiedAssignments, modifiedExcluded, nearestColorIdx };
+}
+
 export function getOutlineMask(
   assignments: number[],
   colors: ColorSpec[],
   width: number,
   height: number,
-  settings: ImageSettings
+  settings: ImageSettings,
+  overrideExcluded?: Uint8Array
 ): Uint8Array {
   const outlineMask = new Uint8Array(width * height);
   if (!settings.outlineEnabled || width === 0 || height === 0) {
@@ -293,7 +381,7 @@ export function getOutlineMask(
   const scaleY = settings.heightMM / height;
   const halfPixelMM = 0.5 * Math.min(scaleX, scaleY);
 
-  const excluded = getExcludedPixels(assignments, colors, width, height, settings.smartBackgroundRemoval);
+  const excluded = overrideExcluded || getExcludedPixels(assignments, colors, width, height, settings.smartBackgroundRemoval);
 
   // Allocate source grids and distance maps
   const outerSrcX = new Int16Array(width * height).fill(-1);

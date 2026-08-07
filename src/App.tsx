@@ -30,8 +30,6 @@ const DEFAULT_SETTINGS: ImageSettings = {
   numColors: 4,
   thickness: 2.4,
   layerHeight: 0.2,
-  basePlateEnabled: true,
-  basePlateThickness: 0.8,
   puzzleMode: true,
   resolution: 1024, // High (1024px) is the default/recommended resolution
   widthMM: 100,
@@ -43,6 +41,10 @@ const DEFAULT_SETTINGS: ImageSettings = {
   outlineEnabled: false, // color boundary outline off by default
   outlineWidthMM: 0.8, // 0.8mm default setting (two standard 0.4mm passes)
   outlineColor: '#000000', // black default outline color
+  keyringEnabled: false,
+  keyringDiameter: 4.0,
+  keyringX: 0,
+  keyringY: 45, // Default placed near top edge
 };
 
 // Quick preset palettes for user inspiration
@@ -60,7 +62,9 @@ export default function App() {
   const [imageHeight, setImageHeight] = useState<number>(0);
   const [rawAssignments, setRawAssignments] = useState<number[]>([]);
   const [assignments, setAssignments] = useState<number[]>([]);
-  const [basePlateColor, setBasePlateColor] = useState<string>('#1e293b'); // Dark Slate default
+
+  // Keyring drag interaction state
+  const [isDraggingKeyring, setIsDraggingKeyring] = useState<boolean>(false);
 
   // Three.js model representation
   const [modelGroup, setModelGroup] = useState<THREE.Group | null>(null);
@@ -291,6 +295,53 @@ export default function App() {
     setAssignments(processed);
   }, [rawAssignments, imageWidth, imageHeight, settings.noiseThreshold]);
 
+  // Drag and drop interaction on 2D preview canvas
+  const handleCanvasInteraction = (e: React.MouseEvent<HTMLCanvasElement> | React.TouchEvent<HTMLCanvasElement>, endDragging = false) => {
+    if (!settings.keyringEnabled || assignments.length === 0 || imageWidth === 0 || imageHeight === 0) return;
+    const canvas = quantizedCanvasRef.current;
+    if (!canvas) return;
+
+    const rect = canvas.getBoundingClientRect();
+    let clientX = 0;
+    let clientY = 0;
+
+    if ('touches' in e) {
+      if (e.touches.length === 0) return;
+      clientX = e.touches[0].clientX;
+      clientY = e.touches[0].clientY;
+    } else {
+      clientX = e.clientX;
+      clientY = e.clientY;
+    }
+
+    const clickX = clientX - rect.left;
+    const clickY = clientY - rect.top;
+
+    // Convert to relative coordinate (0 to 1)
+    const normX = clickX / rect.width;
+    const normY = clickY / rect.height;
+
+    // Convert normalized coordinates to millimeter coordinates (centered)
+    const keyringX = Math.round(((normX - 0.5) * settings.widthMM) * 10) / 10;
+    const keyringY = Math.round(((0.5 - normY) * settings.heightMM) * 10) / 10;
+
+    // Extend range slightly beyond model's bounding box as requested (+/- Width/2 + 15mm, Height/2 + 15mm)
+    const limitX = settings.widthMM / 2 + 15;
+    const limitY = settings.heightMM / 2 + 15;
+    const clampedX = Math.max(-limitX, Math.min(limitX, keyringX));
+    const clampedY = Math.max(-limitY, Math.min(limitY, keyringY));
+
+    setSettings(prev => ({
+      ...prev,
+      keyringX: clampedX,
+      keyringY: clampedY
+    }));
+
+    if (endDragging) {
+      setIsDraggingKeyring(false);
+    }
+  };
+
   // 3. Render the quantized 2D canvas preview
   useEffect(() => {
     if (assignments.length === 0 || colors.length === 0 || imageWidth === 0 || imageHeight === 0) return;
@@ -340,6 +391,37 @@ export default function App() {
     }
 
     ctx.putImageData(imgData, 0, 0);
+
+    // Draw keyring overlays on top of the pixels
+    if (settings.keyringEnabled) {
+      // Find the pixel positions for the keyring hole center
+      const centerX = ((settings.keyringX / settings.widthMM) + 0.5) * imageWidth;
+      const centerY = (0.5 - (settings.keyringY / settings.heightMM)) * imageHeight;
+
+      const scale = Math.min(imageWidth / settings.widthMM, imageHeight / settings.heightMM);
+      const rPixel = (settings.keyringDiameter / 2) * scale;
+      const RPixel = rPixel + 0.8 * scale;
+
+      // 1. Draw Outer Reinforcing Ring (Green)
+      ctx.beginPath();
+      ctx.arc(centerX, centerY, RPixel, 0, Math.PI * 2);
+      ctx.strokeStyle = '#10b981'; // Emerald
+      ctx.lineWidth = Math.max(1.5, 0.8 * scale);
+      ctx.stroke();
+
+      // 2. Draw Inner Hole (Red/Crimson)
+      ctx.beginPath();
+      ctx.arc(centerX, centerY, rPixel, 0, Math.PI * 2);
+      ctx.strokeStyle = '#ef4444'; // Red
+      ctx.lineWidth = Math.max(1.5, 0.4 * scale);
+      ctx.stroke();
+
+      // 3. Draw Center Marker
+      ctx.beginPath();
+      ctx.arc(centerX, centerY, 3, 0, Math.PI * 2);
+      ctx.fillStyle = '#f59e0b'; // Amber center dot
+      ctx.fill();
+    }
   }, [assignments, colors, imageWidth, imageHeight, settings]);
 
   // 4. Re-calculate the 3D Model Group whenever colors, settings, or assignments change
@@ -357,15 +439,14 @@ export default function App() {
         colors,
         imageWidth,
         imageHeight,
-        settings,
-        basePlateColor
+        settings
       );
       setModelGroup(group);
       setModelMeshes(meshes);
     };
 
     buildModel();
-  }, [assignments, colors, imageWidth, imageHeight, settings, basePlateColor]);
+  }, [assignments, colors, imageWidth, imageHeight, settings]);
 
   // 5. Handling Image Uploads & Drag-and-Drop
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -475,11 +556,11 @@ export default function App() {
 
   // Printing Filament estimate computation
   const computePrintingEstimates = () => {
-    const activeMeshes = modelMeshes.filter(m => m.name !== 'Base Plate');
+    const activeMeshes = modelMeshes;
     const totalMeshesCount = modelMeshes.length;
 
     // Estimate total layers
-    const totalLayers = Math.round((settings.thickness + (settings.basePlateEnabled ? settings.basePlateThickness : 0)) / settings.layerHeight);
+    const totalLayers = Math.round(settings.thickness / settings.layerHeight);
 
     // In stacked mode, the number of filament change events (filament swaps) is typically: active color count - 1
     // In puzzle mode, unless printed as single parts and assembled, filament is swapped at each layer height boundary if printed on the same bed,
@@ -1029,66 +1110,104 @@ export default function App() {
               </select>
             </div>
 
-            {/* Base Plate Segment Toggle */}
+            {/* Keyring Hole Generator Section */}
             <div className="p-3.5 bg-slate-950/60 rounded-xl border border-slate-800 flex flex-col gap-3">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
-                  <Box className="w-4 h-4 text-emerald-400" />
-                  Base Plate (Backing Bed)
+                  <HelpCircle className="w-4 h-4 text-emerald-400" />
+                  Keyring Hole Generator
                 </span>
                 <button
-                  onClick={() => setSettings({ ...settings, basePlateEnabled: !settings.basePlateEnabled })}
+                  onClick={() => setSettings({ ...settings, keyringEnabled: !settings.keyringEnabled })}
                   className={`w-9 h-5 rounded-full transition relative flex items-center ${
-                    settings.basePlateEnabled ? 'bg-indigo-600' : 'bg-slate-800'
+                    settings.keyringEnabled ? 'bg-indigo-600' : 'bg-slate-800'
                   }`}
                 >
                   <span
                     className={`w-3.5 h-3.5 bg-white rounded-full transition absolute ${
-                      settings.basePlateEnabled ? 'left-4.5' : 'left-1'
+                      settings.keyringEnabled ? 'left-4.5' : 'left-1'
                     }`}
                   />
                 </button>
               </div>
 
-              {settings.basePlateEnabled && (
-                <div className="flex flex-col gap-3 pt-2.5 border-t border-slate-800/80">
+              {settings.keyringEnabled && (
+                <div className="flex flex-col gap-4 pt-2.5 border-t border-slate-800/80">
+                  {/* Tip banner */}
+                  <div className="p-2.5 bg-indigo-950/40 border border-indigo-900/40 rounded-lg text-[10px] text-indigo-300 leading-relaxed">
+                    💡 <strong>Tip:</strong> Toggle the <strong>"2D Segmented Canvas"</strong> tab above to easily drag and drop the keyring hole position directly on the image with your mouse or touch!
+                  </div>
+
+                  {/* Hole Diameter */}
                   <div>
                     <div className="flex items-center justify-between text-[11px] mb-1">
-                      <span className="text-slate-400">Plate Thickness</span>
-                      <span className="text-slate-300 font-mono">{settings.basePlateThickness.toFixed(1)} mm</span>
+                      <span className="text-slate-400">Hole Diameter (2.0 - 8.0 mm)</span>
+                      <span className="text-indigo-400 font-mono font-semibold">{settings.keyringDiameter.toFixed(1)} mm</span>
                     </div>
                     <input
                       type="range"
-                      min="0.4"
-                      max="4.0"
+                      min="2.0"
+                      max="8.0"
                       step="0.1"
-                      value={settings.basePlateThickness}
-                      onChange={(e) => setSettings({ ...settings, basePlateThickness: parseFloat(e.target.value) })}
+                      value={settings.keyringDiameter}
+                      onChange={(e) => setSettings({ ...settings, keyringDiameter: parseFloat(e.target.value) })}
+                      className="w-full h-1 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-indigo-500"
+                    />
+                    <div className="text-[9px] text-slate-500 mt-0.5">
+                      Includes auto-reinforcing 0.8mm solid ring surrounding the hole.
+                    </div>
+                  </div>
+
+                  {/* Position X */}
+                  <div>
+                    <div className="flex items-center justify-between text-[11px] mb-1">
+                      <span className="text-slate-400">Hole Position X (Offset)</span>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="number"
+                          step="0.1"
+                          value={settings.keyringX}
+                          onChange={(e) => setSettings({ ...settings, keyringX: parseFloat(e.target.value) || 0 })}
+                          className="w-14 bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-right font-mono text-xs text-indigo-400"
+                        />
+                        <span className="text-slate-500 text-[10px]">mm</span>
+                      </div>
+                    </div>
+                    <input
+                      type="range"
+                      min={-(settings.widthMM / 2 + 15)}
+                      max={settings.widthMM / 2 + 15}
+                      step="0.1"
+                      value={settings.keyringX}
+                      onChange={(e) => setSettings({ ...settings, keyringX: parseFloat(e.target.value) })}
                       className="w-full h-1 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-indigo-500"
                     />
                   </div>
 
-                  {/* Base Plate color selector */}
-                  <div className="flex items-center justify-between">
-                    <span className="text-[11px] text-slate-400">Plate Color Swatch</span>
-                    <div className="flex items-center gap-1.5">
-                      {['#1e293b', '#000000', '#f8fafc', '#ec4899'].map((c) => (
-                        <button
-                          key={c}
-                          onClick={() => setBasePlateColor(c)}
-                          className={`w-4 h-4 rounded-full border ${
-                            basePlateColor === c ? 'border-indigo-400 ring-2 ring-indigo-500/20' : 'border-transparent'
-                          }`}
-                          style={{ backgroundColor: c }}
+                  {/* Position Y */}
+                  <div>
+                    <div className="flex items-center justify-between text-[11px] mb-1">
+                      <span className="text-slate-400">Hole Position Y (Offset)</span>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="number"
+                          step="0.1"
+                          value={settings.keyringY}
+                          onChange={(e) => setSettings({ ...settings, keyringY: parseFloat(e.target.value) || 0 })}
+                          className="w-14 bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-right font-mono text-xs text-indigo-400"
                         />
-                      ))}
-                      <input
-                        type="color"
-                        value={basePlateColor}
-                        onChange={(e) => setBasePlateColor(e.target.value)}
-                        className="w-5 h-5 p-0 border-0 bg-transparent cursor-pointer rounded"
-                      />
+                        <span className="text-slate-500 text-[10px]">mm</span>
+                      </div>
                     </div>
+                    <input
+                      type="range"
+                      min={-(settings.heightMM / 2 + 15)}
+                      max={settings.heightMM / 2 + 15}
+                      step="0.1"
+                      value={settings.keyringY}
+                      onChange={(e) => setSettings({ ...settings, keyringY: parseFloat(e.target.value) })}
+                      className="w-full h-1 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-indigo-500"
+                    />
                   </div>
                 </div>
               )}
@@ -1214,8 +1333,37 @@ export default function App() {
 
             {/* TAB: 2D Quantized Pixel Canvas */}
             <div className={`w-full h-full flex items-center justify-center ${activeTab === '2d' ? 'block' : 'hidden'}`}>
-              <div className="max-w-full max-h-[500px] rounded-lg overflow-hidden border border-slate-800 shadow-md">
-                <canvas ref={quantizedCanvasRef} className="max-w-full h-auto block object-contain" />
+              <div className="max-w-full max-h-[500px] rounded-lg overflow-hidden border border-slate-800 shadow-md relative">
+                <canvas
+                  ref={quantizedCanvasRef}
+                  className={`max-w-full h-auto block object-contain ${settings.keyringEnabled ? 'cursor-crosshair' : 'cursor-default'}`}
+                  onMouseDown={(e) => {
+                    setIsDraggingKeyring(true);
+                    handleCanvasInteraction(e);
+                  }}
+                  onMouseMove={(e) => {
+                    if (isDraggingKeyring) {
+                      handleCanvasInteraction(e);
+                    }
+                  }}
+                  onMouseUp={(e) => handleCanvasInteraction(e, true)}
+                  onMouseLeave={() => setIsDraggingKeyring(false)}
+                  onTouchStart={(e) => {
+                    setIsDraggingKeyring(true);
+                    handleCanvasInteraction(e);
+                  }}
+                  onTouchMove={(e) => {
+                    if (isDraggingKeyring) {
+                      handleCanvasInteraction(e);
+                    }
+                  }}
+                  onTouchEnd={(e) => handleCanvasInteraction(e, true)}
+                />
+                {settings.keyringEnabled && (
+                  <div className="absolute top-2 left-2 bg-slate-900/90 backdrop-blur-md px-2 py-1 rounded text-[10px] text-slate-300 pointer-events-none select-none border border-slate-800">
+                    💡 Click & Drag anywhere on canvas to reposition Keyring Hole
+                  </div>
+                )}
               </div>
             </div>
           </div>
