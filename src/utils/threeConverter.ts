@@ -8,7 +8,8 @@ import {
   getPolygonArea,
   isPointInPolygon,
   getOutlineMask,
-  extractMaskRectangles
+  extractMaskRectangles,
+  applyKeyringToPixels
 } from './imageProcessor';
 
 /**
@@ -114,8 +115,7 @@ export function generate3DModelGroup(
   colors: ColorSpec[],
   width: number,
   height: number,
-  settings: ImageSettings,
-  basePlateColor: string = '#334155' // default slate-700
+  settings: ImageSettings
 ): { group: THREE.Group; meshes: { mesh: THREE.Mesh; hex: string; name: string }[] } {
   const group = new THREE.Group();
   const meshesList: { mesh: THREE.Mesh; hex: string; name: string }[] = [];
@@ -125,39 +125,24 @@ export function generate3DModelGroup(
   const scaleY = settings.heightMM / height;
 
   // Calculate excluded background pixels mask
-  const excluded = getExcludedPixels(assignments, colors, width, height, settings.smartBackgroundRemoval);
+  const rawExcluded = getExcludedPixels(assignments, colors, width, height, settings.smartBackgroundRemoval);
 
-  // Track base offset for extrusion
-  const baseOffset = settings.basePlateEnabled ? settings.basePlateThickness : 0;
+  // Apply keyring logic to pixels (cuts hole and adds reinforcing ring)
+  const { modifiedAssignments, modifiedExcluded, nearestColorIdx } = applyKeyringToPixels(
+    assignments,
+    colors,
+    width,
+    height,
+    settings,
+    rawExcluded
+  );
 
-  // 1. Add Base Plate if enabled
-  if (settings.basePlateEnabled && settings.basePlateThickness > 0) {
-    const baseWidth = settings.widthMM;
-    const baseHeight = settings.heightMM;
-    const baseGeo = new THREE.BoxGeometry(baseWidth, baseHeight, settings.basePlateThickness);
-
-    const baseMat = new THREE.MeshStandardMaterial({
-      color: new THREE.Color(basePlateColor),
-      roughness: 0.5,
-      metalness: 0.1,
-    });
-
-    const baseMesh = new THREE.Mesh(baseGeo, baseMat);
-    // BoxGeometry is centered, so we adjust its position so the bottom of the base is at Z = 0
-    baseMesh.position.set(0, 0, settings.basePlateThickness / 2);
-    baseMesh.name = "BasePlate";
-
-    group.add(baseMesh);
-    meshesList.push({
-      mesh: baseMesh,
-      hex: basePlateColor,
-      name: "Base Plate",
-    });
-  }
+  // Track base offset for extrusion (base plate feature removed, so offset is 0)
+  const baseOffset = 0;
 
   // Calculate boundary outline mask if enabled
   const outlineMask = settings.outlineEnabled
-    ? getOutlineMask(assignments, colors, width, height, settings)
+    ? getOutlineMask(modifiedAssignments, colors, width, height, settings, modifiedExcluded)
     : null;
 
   // Determine colors to process. If smartBackgroundRemoval is enabled, we process all colors
@@ -171,8 +156,8 @@ export function generate3DModelGroup(
     // A. Generate a binary mask for this color
     const mask = new Uint8Array(width * height);
     let maskPixelCount = 0;
-    for (let i = 0; i < assignments.length; i++) {
-      if (assignments[i] === spec.originalIdx && excluded[i] === 0) {
+    for (let i = 0; i < modifiedAssignments.length; i++) {
+      if (modifiedAssignments[i] === spec.originalIdx && modifiedExcluded[i] === 0) {
         if (outlineMask && outlineMask[i] === 1) {
           continue; // subtract outline pixels from individual color regions
         }
@@ -271,6 +256,29 @@ export function generate3DModelGroup(
 
       shapes.push(shape);
     });
+
+    // If keyring is enabled, and this color is the nearest active color to the keyring,
+    // and the keyring reinforcing ring is completely disconnected/external from the traced geometry,
+    // we must analytically add the keyring shape to this color's parts.
+    // If it's already overlapping/intersecting, our pixel-based boolean union will merge it nicely,
+    // but tracing a fully isolated external keyring eyelet is perfectly supported this way too!
+    if (settings.keyringEnabled && spec.originalIdx === nearestColorIdx) {
+      // We will add the keyring ring analytically as a shape (outer circle) with a hole (inner circle)
+      // to guarantee perfect watertight topology regardless of pixel grid sampling issues!
+      const r = settings.keyringDiameter / 2;
+      const R = r + 0.8;
+
+      const keyringShape = new THREE.Shape();
+      // Draw outer circle R
+      keyringShape.absarc(settings.keyringX, settings.keyringY, R, 0, Math.PI * 2, false);
+
+      // Add inner circle r as a hole
+      const keyringHolePath = new THREE.Path();
+      keyringHolePath.absarc(settings.keyringX, settings.keyringY, r, 0, Math.PI * 2, true);
+      keyringShape.holes.push(keyringHolePath);
+
+      shapes.push(keyringShape);
+    }
 
     if (shapes.length === 0) return;
 
