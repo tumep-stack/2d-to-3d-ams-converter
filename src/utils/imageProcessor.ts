@@ -295,26 +295,22 @@ export function getOutlineMask(
 
   const excluded = getExcludedPixels(assignments, colors, width, height, settings.smartBackgroundRemoval);
 
-  // Initialize distance maps and sources
-  const outerDist = new Float32Array(width * height).fill(Infinity);
+  // Allocate source grids and distance maps
   const outerSrcX = new Int16Array(width * height).fill(-1);
   const outerSrcY = new Int16Array(width * height).fill(-1);
+  const outerDist = new Float32Array(width * height).fill(Infinity);
 
-  const internalDist = new Float32Array(width * height).fill(Infinity);
   const internalSrcX = new Int16Array(width * height).fill(-1);
   const internalSrcY = new Int16Array(width * height).fill(-1);
+  const internalDist = new Float32Array(width * height).fill(Infinity);
 
-  const queueOuter: number[] = [];
-  const queueInternal: number[] = [];
-
-  // Identify seeds
+  // 1. Identify seeds and initialize distances
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
       const idx = y * width + x;
-      if (excluded[idx] === 1) continue; // background/inactive pixel can't have outline inside it
+      if (excluded[idx] === 1) continue;
 
       const color = assignments[idx];
-
       let isOuterSeed = false;
       let isInternalSeed = false;
 
@@ -340,93 +336,109 @@ export function getOutlineMask(
       }
 
       if (isOuterSeed) {
-        outerDist[idx] = halfPixelMM;
         outerSrcX[idx] = x;
         outerSrcY[idx] = y;
-        queueOuter.push(idx);
+        outerDist[idx] = halfPixelMM;
       }
       if (isInternalSeed) {
-        internalDist[idx] = halfPixelMM;
         internalSrcX[idx] = x;
         internalSrcY[idx] = y;
-        queueInternal.push(idx);
+        internalDist[idx] = halfPixelMM;
       }
+    }
+  }
+
+  // Helper to check and update distance for a pixel (x, y) using a neighbor's source
+  const updatePixel = (
+    x: number,
+    y: number,
+    nx: number,
+    ny: number,
+    srcX: Int16Array,
+    srcY: Int16Array,
+    distArr: Float32Array
+  ) => {
+    const idx = y * width + x;
+    const nIdx = ny * width + nx;
+    const nsx = srcX[nIdx];
+    const nsy = srcY[nIdx];
+
+    if (nsx !== -1 && nsy !== -1) {
+      const dx = (x - nsx) * scaleX;
+      const dy = (y - nsy) * scaleY;
+      const d = Math.sqrt(dx * dx + dy * dy) + halfPixelMM;
+      if (d < distArr[idx]) {
+        distArr[idx] = d;
+        srcX[idx] = nsx;
+        srcY[idx] = nsy;
+      }
+    }
+  };
+
+  // 2. Scan passes for outer boundary distance
+  // Forward pass (top-left to bottom-right)
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = y * width + x;
+      if (excluded[idx] === 1) continue;
+
+      // Check left
+      if (x > 0) updatePixel(x, y, x - 1, y, outerSrcX, outerSrcY, outerDist);
+      // Check top-left
+      if (x > 0 && y > 0) updatePixel(x, y, x - 1, y - 1, outerSrcX, outerSrcY, outerDist);
+      // Check top
+      if (y > 0) updatePixel(x, y, x, y - 1, outerSrcX, outerSrcY, outerDist);
+      // Check top-right
+      if (x < width - 1 && y > 0) updatePixel(x, y, x + 1, y - 1, outerSrcX, outerSrcY, outerDist);
+    }
+  }
+
+  // Backward pass (bottom-right to top-left)
+  for (let y = height - 1; y >= 0; y--) {
+    for (let x = width - 1; x >= 0; x--) {
+      const idx = y * width + x;
+      if (excluded[idx] === 1) continue;
+
+      // Check right
+      if (x < width - 1) updatePixel(x, y, x + 1, y, outerSrcX, outerSrcY, outerDist);
+      // Check bottom-right
+      if (x < width - 1 && y < height - 1) updatePixel(x, y, x + 1, y + 1, outerSrcX, outerSrcY, outerDist);
+      // Check bottom
+      if (y < height - 1) updatePixel(x, y, x, y + 1, outerSrcX, outerSrcY, outerDist);
+      // Check bottom-left
+      if (x > 0 && y < height - 1) updatePixel(x, y, x - 1, y + 1, outerSrcX, outerSrcY, outerDist);
+    }
+  }
+
+  // 3. Scan passes for internal boundary distance
+  // Forward pass
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = y * width + x;
+      if (excluded[idx] === 1) continue;
+
+      if (x > 0) updatePixel(x, y, x - 1, y, internalSrcX, internalSrcY, internalDist);
+      if (x > 0 && y > 0) updatePixel(x, y, x - 1, y - 1, internalSrcX, internalSrcY, internalDist);
+      if (y > 0) updatePixel(x, y, x, y - 1, internalSrcX, internalSrcY, internalDist);
+      if (x < width - 1 && y > 0) updatePixel(x, y, x + 1, y - 1, internalSrcX, internalSrcY, internalDist);
+    }
+  }
+
+  // Backward pass
+  for (let y = height - 1; y >= 0; y--) {
+    for (let x = width - 1; x >= 0; x--) {
+      const idx = y * width + x;
+      if (excluded[idx] === 1) continue;
+
+      if (x < width - 1) updatePixel(x, y, x + 1, y, internalSrcX, internalSrcY, internalDist);
+      if (x < width - 1 && y < height - 1) updatePixel(x, y, x + 1, y + 1, internalSrcX, internalSrcY, internalDist);
+      if (y < height - 1) updatePixel(x, y, x, y + 1, internalSrcX, internalSrcY, internalDist);
+      if (x > 0 && y < height - 1) updatePixel(x, y, x - 1, y + 1, internalSrcX, internalSrcY, internalDist);
     }
   }
 
   const maxOuterWidth = settings.outlineWidthMM;
   const maxInternalWidth = settings.outlineWidthMM / 2;
-
-  // BFS for outer boundaries
-  let headOuter = 0;
-  while (headOuter < queueOuter.length) {
-    const idx = queueOuter[headOuter++];
-    const cx = idx % width;
-    const cy = Math.floor(idx / width);
-    const sx = outerSrcX[idx];
-    const sy = outerSrcY[idx];
-
-    // Explore 8-way neighbors for smoother distance propagation
-    for (let dy = -1; dy <= 1; dy++) {
-      const ny = cy + dy;
-      if (ny < 0 || ny >= height) continue;
-      for (let dx = -1; dx <= 1; dx++) {
-        if (dx === 0 && dy === 0) continue;
-        const nx = cx + dx;
-        if (nx < 0 || nx >= width) continue;
-
-        const nIdx = ny * width + nx;
-        if (excluded[nIdx] === 1) continue;
-
-        // Calculate exact Euclidean physical distance from (nx, ny) to the source (sx, sy)
-        const pDx = (nx - sx) * scaleX;
-        const pDy = (ny - sy) * scaleY;
-        const newDist = Math.sqrt(pDx * pDx + pDy * pDy) + halfPixelMM;
-
-        if (newDist <= maxOuterWidth && newDist < outerDist[nIdx]) {
-          outerDist[nIdx] = newDist;
-          outerSrcX[nIdx] = sx;
-          outerSrcY[nIdx] = sy;
-          queueOuter.push(nIdx);
-        }
-      }
-    }
-  }
-
-  // BFS for internal boundaries
-  let headInternal = 0;
-  while (headInternal < queueInternal.length) {
-    const idx = queueInternal[headInternal++];
-    const cx = idx % width;
-    const cy = Math.floor(idx / width);
-    const sx = internalSrcX[idx];
-    const sy = internalSrcY[idx];
-
-    // Explore 8-way neighbors
-    for (let dy = -1; dy <= 1; dy++) {
-      const ny = cy + dy;
-      if (ny < 0 || ny >= height) continue;
-      for (let dx = -1; dx <= 1; dx++) {
-        if (dx === 0 && dy === 0) continue;
-        const nx = cx + dx;
-        if (nx < 0 || nx >= width) continue;
-
-        const nIdx = ny * width + nx;
-        if (excluded[nIdx] === 1) continue;
-
-        const pDx = (nx - sx) * scaleX;
-        const pDy = (ny - sy) * scaleY;
-        const newDist = Math.sqrt(pDx * pDx + pDy * pDy) + halfPixelMM;
-
-        if (newDist <= maxInternalWidth && newDist < internalDist[nIdx]) {
-          internalDist[nIdx] = newDist;
-          internalSrcX[nIdx] = sx;
-          internalSrcY[nIdx] = sy;
-          queueInternal.push(nIdx);
-        }
-      }
-    }
-  }
 
   // Build the final combined outline mask
   for (let i = 0; i < outlineMask.length; i++) {
@@ -585,6 +597,63 @@ export interface QuantizedRect {
   y: number;
   w: number;
   h: number;
+}
+
+/**
+ * Greedily merges contiguous mask pixel runs into 2D rectangles to optimize the 3D model.
+ * Extremely fast, watertight, and highly optimized for rendering/slicing thin/complex features.
+ */
+export function extractMaskRectangles(
+  mask: Uint8Array,
+  width: number,
+  height: number
+): QuantizedRect[] {
+  const visited = new Uint8Array(width * height);
+  const rects: QuantizedRect[] = [];
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = y * width + x;
+      if (mask[idx] === 1 && visited[idx] === 0) {
+        // Find maximum width of active sequence in this row
+        let w = 0;
+        while (
+          x + w < width &&
+          mask[y * width + (x + w)] === 1 &&
+          visited[y * width + (x + w)] === 0
+        ) {
+          w++;
+        }
+
+        // Expand vertically
+        let h = 1;
+        let canExpand = true;
+        while (y + h < height && canExpand) {
+          for (let k = 0; k < w; k++) {
+            const checkIdx = (y + h) * width + (x + k);
+            if (mask[checkIdx] !== 1 || visited[checkIdx] !== 0) {
+              canExpand = false;
+              break;
+            }
+          }
+          if (canExpand) {
+            h++;
+          }
+        }
+
+        // Mark these pixels as visited
+        for (let r = 0; r < h; r++) {
+          for (let c = 0; c < w; c++) {
+            visited[(y + r) * width + (x + c)] = 1;
+          }
+        }
+
+        rects.push({ x, y, w, h });
+      }
+    }
+  }
+
+  return rects;
 }
 
 export function extractColorRectangles(
