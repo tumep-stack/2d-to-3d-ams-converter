@@ -1,16 +1,31 @@
 import * as THREE from 'three';
+import * as ClipperLib from 'clipper-lib';
 import {
   ColorSpec,
   ImageSettings,
   getExcludedPixels,
   traceBinaryContours,
   simplifyPolygon,
-  getPolygonArea,
-  isPointInPolygon,
   getOutlineMask,
   extractMaskRectangles,
   applyKeyringToPixels
 } from './imageProcessor';
+
+const CLIPPER_SCALE = 100000;
+
+function createClipperCircle(cx: number, cy: number, rad: number, segments: number = 64): ClipperLib.Path {
+  const path: ClipperLib.Path = [];
+  for (let i = 0; i < segments; i++) {
+    const angle = (i * Math.PI * 2) / segments;
+    const x = cx + rad * Math.cos(angle);
+    const y = cy + rad * Math.sin(angle);
+    path.push({
+      X: Math.round(x * CLIPPER_SCALE),
+      Y: Math.round(y * CLIPPER_SCALE)
+    });
+  }
+  return path;
+}
 
 /**
  * Creates a highly-optimized THREE.BufferGeometry representing a set of 3D boxes.
@@ -153,11 +168,11 @@ export function generate3DModelGroup(
 
   // 2. Generate meshes for each processed color using Marching Squares + THREE.ExtrudeGeometry
   colorsToProcess.forEach((spec, activeIdx) => {
-    // A. Generate a binary mask for this color
+    // A. Generate a binary mask for this color (using solid raw assignments and excluded so we clip analytically)
     const mask = new Uint8Array(width * height);
     let maskPixelCount = 0;
-    for (let i = 0; i < modifiedAssignments.length; i++) {
-      if (modifiedAssignments[i] === spec.originalIdx && modifiedExcluded[i] === 0) {
+    for (let i = 0; i < assignments.length; i++) {
+      if (assignments[i] === spec.originalIdx && rawExcluded[i] === 0) {
         if (outlineMask && outlineMask[i] === 1) {
           continue; // subtract outline pixels from individual color regions
         }
@@ -172,83 +187,82 @@ export function generate3DModelGroup(
     const contours = traceBinaryContours(mask, width, height);
     if (contours.length === 0) return;
 
-    // C. Group contours into outer loops and holes
-    const outers: { points: { x: number; y: number }[]; area: number }[] = [];
-    const holes: { points: { x: number; y: number }[]; area: number }[] = [];
-
+    // C. Convert contours to high-precision scaled Clipper subject paths
+    const subjectPaths: ClipperLib.Paths = [];
     contours.forEach((contour) => {
-      const area = getPolygonArea(contour.points);
-      if (area > 0) {
-        outers.push({ points: contour.points, area });
-      } else if (area < 0) {
-        holes.push({ points: contour.points, area });
-      }
+      const simplified = simplifyPolygon(contour.points, settings.edgeSmoothing);
+      if (simplified.length < 3) return;
+
+      const path: ClipperLib.Path = simplified.map((pt) => ({
+        X: Math.round(((pt.x - width / 2) * scaleX) * CLIPPER_SCALE),
+        Y: Math.round((-(pt.y - height / 2) * scaleY) * CLIPPER_SCALE)
+      }));
+      subjectPaths.push(path);
     });
 
-    // Sort outers by area descending to process largest first
-    outers.sort((a, b) => b.area - a.area);
+    // D. If keyring is enabled, and this color is nearestColorIdx, union the reinforcing outer ring
+    if (settings.keyringEnabled && spec.originalIdx === nearestColorIdx) {
+      const r = settings.keyringDiameter / 2;
+      const R = r + 0.8;
+      const keyringRingPath = createClipperCircle(settings.keyringX, settings.keyringY, R, 64);
+      subjectPaths.push(keyringRingPath);
+    }
 
-    // Map each hole to its parent outer contour (which is the smallest outer contour that contains it)
-    const outerWithHoles = outers.map((outer) => ({
-      outer: outer.points,
-      holes: [] as { x: number; y: number }[][],
-    }));
+    // E. Perform exact boolean Clipper operation and self-intersection cleanup
+    const clipper = new ClipperLib.Clipper();
+    clipper.AddPaths(subjectPaths, ClipperLib.PolyType.ptSubject, true);
 
-    holes.forEach((hole) => {
-      // Find the smallest outer contour that contains the first point of the hole
-      const firstPoint = hole.points[0];
-      let bestOuterIdx = -1;
-      let minOuterArea = Infinity;
+    if (settings.keyringEnabled) {
+      const r = settings.keyringDiameter / 2;
+      const keyringHolePath = createClipperCircle(settings.keyringX, settings.keyringY, r, 64);
+      clipper.AddPath(keyringHolePath, ClipperLib.PolyType.ptClip, true);
+    }
 
-      outers.forEach((outer, idx) => {
-        if (isPointInPolygon(firstPoint, outer.points)) {
-          if (outer.area < minOuterArea) {
-            minOuterArea = outer.area;
-            bestOuterIdx = idx;
-          }
-        }
-      });
+    const polyTree = new ClipperLib.PolyTree();
+    const clipType = settings.keyringEnabled ? ClipperLib.ClipType.ctDifference : ClipperLib.ClipType.ctUnion;
+    clipper.Execute(
+      clipType,
+      polyTree,
+      ClipperLib.PolyFillType.pftEvenOdd,
+      ClipperLib.PolyFillType.pftEvenOdd
+    );
 
-      if (bestOuterIdx !== -1) {
-        outerWithHoles[bestOuterIdx].holes.push(hole.points);
-      }
-    });
+    // Clean up polygons to eliminate collinear points and self-intersections
+    let solutionPaths = ClipperLib.Clipper.PolyTreeToPaths(polyTree);
+    solutionPaths = ClipperLib.Clipper.CleanPolygons(solutionPaths, 0.05 * CLIPPER_SCALE);
 
-    // D. Create THREE.Shape objects
+    // Re-execute Union on cleaned paths to construct perfectly structured ExPolygons
+    const cleanClipper = new ClipperLib.Clipper();
+    cleanClipper.AddPaths(solutionPaths, ClipperLib.PolyType.ptSubject, true);
+    const cleanPolyTree = new ClipperLib.PolyTree();
+    cleanClipper.Execute(
+      ClipperLib.ClipType.ctUnion,
+      cleanPolyTree,
+      ClipperLib.PolyFillType.pftEvenOdd,
+      ClipperLib.PolyFillType.pftEvenOdd
+    );
+
+    const exPolys = ClipperLib.JS.PolyTreeToExPolygons(cleanPolyTree);
+
+    // F. Map ExPolygons to THREE.Shape objects
     const shapes: THREE.Shape[] = [];
-
-    outerWithHoles.forEach(({ outer, holes: shapeHoles }) => {
-      // Simplify the outer contour
-      const simplifiedOuter = simplifyPolygon(outer, settings.edgeSmoothing);
-      if (simplifiedOuter.length < 3) return;
+    exPolys.forEach((exPoly) => {
+      const outer = exPoly.outer;
+      if (outer.length < 3) return;
 
       const shape = new THREE.Shape();
-      // Translate to centered coordinates
-      const startX = (simplifiedOuter[0].x - width / 2) * scaleX;
-      const startY = -(simplifiedOuter[0].y - height / 2) * scaleY;
-      shape.moveTo(startX, startY);
-
-      for (let i = 1; i < simplifiedOuter.length; i++) {
-        const px = (simplifiedOuter[i].x - width / 2) * scaleX;
-        const py = -(simplifiedOuter[i].y - height / 2) * scaleY;
-        shape.lineTo(px, py);
+      shape.moveTo(outer[0].X / CLIPPER_SCALE, outer[0].Y / CLIPPER_SCALE);
+      for (let i = 1; i < outer.length; i++) {
+        shape.lineTo(outer[i].X / CLIPPER_SCALE, outer[i].Y / CLIPPER_SCALE);
       }
       shape.closePath();
 
-      // Add holes
-      shapeHoles.forEach((hole) => {
-        const simplifiedHole = simplifyPolygon(hole, settings.edgeSmoothing);
-        if (simplifiedHole.length < 3) return;
-
+      exPoly.holes.forEach((hole) => {
+        if (hole.length < 3) return;
         const path = new THREE.Path();
-        const holeStartX = (simplifiedHole[0].x - width / 2) * scaleX;
-        const holeStartY = -(simplifiedHole[0].y - height / 2) * scaleY;
-        path.moveTo(holeStartX, holeStartY);
-
-        for (let i = 1; i < simplifiedHole.length; i++) {
-          const px = (simplifiedHole[i].x - width / 2) * scaleX;
-          const py = -(simplifiedHole[i].y - height / 2) * scaleY;
-          path.lineTo(px, py);
+        path.moveTo(hole[0].X / CLIPPER_SCALE, hole[0].Y / CLIPPER_SCALE);
+        for (let i = 1; i < hole.length; i++) {
+          path.lineTo(hole[i].X / CLIPPER_SCALE, hole[i].Y / CLIPPER_SCALE);
         }
         path.closePath();
         shape.holes.push(path);
@@ -256,29 +270,6 @@ export function generate3DModelGroup(
 
       shapes.push(shape);
     });
-
-    // If keyring is enabled, and this color is the nearest active color to the keyring,
-    // and the keyring reinforcing ring is completely disconnected/external from the traced geometry,
-    // we must analytically add the keyring shape to this color's parts.
-    // If it's already overlapping/intersecting, our pixel-based boolean union will merge it nicely,
-    // but tracing a fully isolated external keyring eyelet is perfectly supported this way too!
-    if (settings.keyringEnabled && spec.originalIdx === nearestColorIdx) {
-      // We will add the keyring ring analytically as a shape (outer circle) with a hole (inner circle)
-      // to guarantee perfect watertight topology regardless of pixel grid sampling issues!
-      const r = settings.keyringDiameter / 2;
-      const R = r + 0.8;
-
-      const keyringShape = new THREE.Shape();
-      // Draw outer circle R
-      keyringShape.absarc(settings.keyringX, settings.keyringY, R, 0, Math.PI * 2, false);
-
-      // Add inner circle r as a hole
-      const keyringHolePath = new THREE.Path();
-      keyringHolePath.absarc(settings.keyringX, settings.keyringY, r, 0, Math.PI * 2, true);
-      keyringShape.holes.push(keyringHolePath);
-
-      shapes.push(keyringShape);
-    }
 
     if (shapes.length === 0) return;
 
