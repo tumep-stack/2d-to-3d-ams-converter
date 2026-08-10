@@ -82,17 +82,26 @@ export function quantizeColors(
     });
   }
 
+  // Find unique colors in trainingPoints to limit total cluster count to actual unique colors
+  const uniqueKeys = new Set<number>();
+  for (const pt of trainingPoints) {
+    const key = (pt.r << 16) | (pt.g << 8) | pt.b;
+    uniqueKeys.add(key);
+  }
+  const uniqueColorCount = uniqueKeys.size;
+
+  // We run K-Means with K clusters where K is larger than numColors to capture minor colors
+  const K = Math.min(uniqueColorCount, Math.max(24, numColors * 2));
+
   // 2. Initialize centroids using K-Means++ style selection
   const centroids: { r: number; g: number; b: number }[] = [];
-  if (trainingPoints.length > 0) {
-    // Start with a random point
+  if (trainingPoints.length > 0 && K > 0) {
     centroids.push(trainingPoints[Math.floor(Math.random() * trainingPoints.length)]);
 
-    while (centroids.length < numColors && centroids.length < trainingPoints.length) {
+    while (centroids.length < K && centroids.length < trainingPoints.length) {
       let maxDist = -1;
       let nextCentroid = trainingPoints[0];
 
-      // For a random set of candidates, find one that maximizes distance to nearest existing centroid
       const candidateCount = Math.min(50, trainingPoints.length);
       for (let c = 0; c < candidateCount; c++) {
         const candidate = trainingPoints[Math.floor(Math.random() * trainingPoints.length)];
@@ -112,59 +121,59 @@ export function quantizeColors(
     }
   }
 
-  // Fill up if we somehow have fewer centroids than numColors
-  while (centroids.length < numColors) {
-    centroids.push({ r: Math.random() * 255, g: Math.random() * 255, b: Math.random() * 255 });
-  }
-
-  // 3. Iterative clustering
-  let assignments = new Int32Array(trainingPoints.length);
-  for (let iter = 0; iter < maxIterations; iter++) {
-    // Assignment step
-    let changed = false;
-    for (let i = 0; i < trainingPoints.length; i++) {
-      const pt = trainingPoints[i];
-      let bestIndex = 0;
-      let minDist = Infinity;
-      for (let k = 0; k < centroids.length; k++) {
-        const d = colorDistance(pt, centroids[k]);
-        if (d < minDist) {
-          minDist = d;
-          bestIndex = k;
+  // 3. Iterative clustering to converge the K centroids
+  let trainingAssignments = new Int32Array(trainingPoints.length);
+  if (centroids.length > 0) {
+    for (let iter = 0; iter < maxIterations; iter++) {
+      let changed = false;
+      for (let i = 0; i < trainingPoints.length; i++) {
+        const pt = trainingPoints[i];
+        let bestIndex = 0;
+        let minDist = Infinity;
+        for (let k = 0; k < centroids.length; k++) {
+          const d = colorDistance(pt, centroids[k]);
+          if (d < minDist) {
+            minDist = d;
+            bestIndex = k;
+          }
+        }
+        if (trainingAssignments[i] !== bestIndex) {
+          trainingAssignments[i] = bestIndex;
+          changed = true;
         }
       }
-      if (assignments[i] !== bestIndex) {
-        assignments[i] = bestIndex;
-        changed = true;
+
+      if (!changed) break;
+
+      const sums = Array.from({ length: centroids.length }, () => ({ r: 0, g: 0, b: 0, count: 0 }));
+      for (let i = 0; i < trainingPoints.length; i++) {
+        const cluster = trainingAssignments[i];
+        const pt = trainingPoints[i];
+        sums[cluster].r += pt.r;
+        sums[cluster].g += pt.g;
+        sums[cluster].b += pt.b;
+        sums[cluster].count++;
       }
-    }
 
-    if (!changed) break;
-
-    // Update step
-    const sums = Array.from({ length: numColors }, () => ({ r: 0, g: 0, b: 0, count: 0 }));
-    for (let i = 0; i < trainingPoints.length; i++) {
-      const cluster = assignments[i];
-      const pt = trainingPoints[i];
-      sums[cluster].r += pt.r;
-      sums[cluster].g += pt.g;
-      sums[cluster].b += pt.b;
-      sums[cluster].count++;
-    }
-
-    for (let k = 0; k < numColors; k++) {
-      if (sums[k].count > 0) {
-        centroids[k].r = sums[k].r / sums[k].count;
-        centroids[k].g = sums[k].g / sums[k].count;
-        centroids[k].b = sums[k].b / sums[k].count;
+      for (let k = 0; k < centroids.length; k++) {
+        if (sums[k].count > 0) {
+          centroids[k].r = sums[k].r / sums[k].count;
+          centroids[k].g = sums[k].g / sums[k].count;
+          centroids[k].b = sums[k].b / sums[k].count;
+        }
       }
     }
   }
 
-  // 4. Assign ALL pixels to final centroids
-  const finalColors = centroids.map((c) => rgbToHex(c.r, c.g, c.b));
-  const allAssignments: number[] = [];
-  allAssignments.length = len;
+  // Ensure we have at least 1 centroid
+  if (centroids.length === 0) {
+    centroids.push({ r: 128, g: 128, b: 128 });
+  }
+
+  // 4. Assign ALL pixels to the converged K centroids
+  const allAssignmentsToK: number[] = [];
+  allAssignmentsToK.length = len;
+  const counts = new Array(centroids.length).fill(0);
 
   for (let i = 0; i < len; i++) {
     const pt = {
@@ -181,12 +190,66 @@ export function quantizeColors(
         bestIndex = k;
       }
     }
-    allAssignments[i] = bestIndex;
+    allAssignmentsToK[i] = bestIndex;
+    counts[bestIndex]++;
+  }
+
+  // 5. Sort detected colors by pixel frequency (dominant area size first)
+  const centroidWithIndex = centroids.map((c, idx) => ({
+    centroid: c,
+    originalIdx: idx,
+    count: counts[idx],
+  }));
+
+  centroidWithIndex.sort((a, b) => b.count - a.count);
+
+  // Take top N (numColors) dominant centroids
+  const topNCount = Math.min(numColors, centroidWithIndex.length);
+  const topNCentroidsWithIndex = centroidWithIndex.slice(0, topNCount);
+
+  // Fill up with random centroids if topNCount is less than numColors
+  const finalCentroids: { r: number; g: number; b: number }[] = topNCentroidsWithIndex.map(x => x.centroid);
+  while (finalCentroids.length < numColors) {
+    finalCentroids.push({ r: Math.random() * 255, g: Math.random() * 255, b: Math.random() * 255 });
+  }
+
+  const finalColors = finalCentroids.map((c) => rgbToHex(c.r, c.g, c.b));
+
+  // Build a lookup map from K indices to our final top N indices (0 to numColors - 1)
+  const mapKToTopN = new Int32Array(centroids.length);
+
+  for (let k = 0; k < centroids.length; k++) {
+    // Check if this k centroid is one of the top N dominant centroids
+    const topIdx = topNCentroidsWithIndex.findIndex(x => x.originalIdx === k);
+    if (topIdx !== -1) {
+      mapKToTopN[k] = topIdx;
+    } else {
+      // Find the mathematically CLOSEST color among the top N dominant colors (using Euclidean distance)
+      const currentCentroid = centroids[k];
+      let bestTopIdx = 0;
+      let minDist = Infinity;
+      for (let n = 0; n < topNCount; n++) {
+        const d = colorDistance(currentCentroid, finalCentroids[n]);
+        if (d < minDist) {
+          minDist = d;
+          bestTopIdx = n;
+        }
+      }
+      mapKToTopN[k] = bestTopIdx;
+    }
+  }
+
+  // 6. Map all pixel assignments to final top N indices
+  const finalAssignments: number[] = [];
+  finalAssignments.length = len;
+  for (let i = 0; i < len; i++) {
+    const kIdx = allAssignmentsToK[i];
+    finalAssignments[i] = mapKToTopN[kIdx];
   }
 
   return {
     colors: finalColors,
-    assignments: allAssignments,
+    assignments: finalAssignments,
   };
 }
 

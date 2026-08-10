@@ -54,6 +54,19 @@ const PRESET_OVERRIDE_COLORS = [
   '#ec4899', '#1e293b', '#f8fafc', '#78716c'
 ];
 
+function sanitizeFilename(name: string): string {
+  if (!name) return 'my_3d_model';
+  // Strip extension
+  const baseName = name.replace(/\.[^/.]+$/, "");
+  // Replace non-alphanumeric with underscores
+  const sanitized = baseName.replace(/[^a-zA-Z0-9_]/g, '_');
+  // Collapse multiple underscores
+  const collapsed = sanitized.replace(/_+/g, '_');
+  // Trim underscores from ends
+  const trimmed = collapsed.replace(/^_+|_+$/g, '');
+  return trimmed || 'my_3d_model';
+}
+
 export default function App() {
   const [settings, setSettings] = useState<ImageSettings>(DEFAULT_SETTINGS);
   const [colors, setColors] = useState<ColorSpec[]>([]);
@@ -62,6 +75,7 @@ export default function App() {
   const [imageHeight, setImageHeight] = useState<number>(0);
   const [rawAssignments, setRawAssignments] = useState<number[]>([]);
   const [assignments, setAssignments] = useState<number[]>([]);
+  const [fileName, setFileName] = useState<string>('my_3d_model');
 
   // Keyring drag interaction state
   const [isDraggingKeyring, setIsDraggingKeyring] = useState<boolean>(false);
@@ -462,6 +476,7 @@ export default function App() {
         const img = new Image();
         img.onload = () => {
           setOriginalImage(img);
+          setFileName(sanitizeFilename(file.name));
           processImage(img, settings, true);
         };
         img.src = event.target.result as string;
@@ -503,7 +518,8 @@ export default function App() {
         const url = URL.createObjectURL(blob);
         const link = document.createElement('a');
         link.href = url;
-        link.download = `multicolor_model_${settings.puzzleMode ? 'puzzle' : 'stacked'}.stl`;
+        const nameToUse = fileName.trim() || 'my_3d_model';
+        link.download = `${nameToUse}.stl`;
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
@@ -528,7 +544,8 @@ export default function App() {
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.download = `multicolor_model_${settings.puzzleMode ? 'puzzle' : 'stacked'}.3mf`;
+      const nameToUse = fileName.trim() || 'my_3d_model';
+      link.download = `${nameToUse}.3mf`;
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
@@ -1236,6 +1253,55 @@ export default function App() {
               </div>
             </div>
           </section>
+
+          {/* Export Settings Panel */}
+          {colors.length > 0 && (
+            <section className="bg-slate-900/50 border border-slate-800 rounded-xl p-5 shadow-sm flex flex-col gap-4">
+              <div className="flex items-center justify-between pb-2 border-b border-slate-800/80">
+                <h2 className="text-sm font-semibold text-slate-200 flex items-center gap-2">
+                  <Download className="w-4 h-4 text-indigo-400" />
+                  Export Settings
+                </h2>
+              </div>
+
+              {/* File Name Text Input */}
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                  File Name
+                </label>
+                <input
+                  type="text"
+                  value={fileName}
+                  onChange={(e) => setFileName(e.target.value)}
+                  placeholder="my_3d_model"
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs font-semibold text-slate-200 focus:outline-none focus:border-indigo-500 transition"
+                />
+                <span className="text-[10px] text-slate-500 mt-1 block">
+                  Saves as {fileName ? `${fileName}.stl` : 'my_3d_model.stl'} or {fileName ? `${fileName}.3mf` : 'my_3d_model.3mf'}
+                </span>
+              </div>
+
+              {/* Action Buttons */}
+              <div className="flex flex-col gap-2.5 pt-2">
+                <button
+                  onClick={downloadSTL}
+                  disabled={modelMeshes.length === 0}
+                  className="flex items-center justify-center gap-2 px-4 py-2.5 bg-slate-800 hover:bg-slate-700 active:bg-slate-750 disabled:opacity-50 text-slate-200 hover:text-white rounded-lg text-xs font-semibold border border-slate-700 transition w-full"
+                >
+                  <Download className="w-4 h-4" />
+                  Export Single STL
+                </button>
+                <button
+                  onClick={download3MF}
+                  disabled={modelMeshes.length === 0}
+                  className="flex items-center justify-center gap-2 px-4 py-2.5 bg-indigo-600 hover:bg-indigo-500 active:bg-indigo-650 disabled:opacity-50 text-white rounded-lg text-xs font-bold transition shadow-md shadow-indigo-600/10 w-full"
+                >
+                  <Download className="w-4 h-4" />
+                  Export Multi-Material 3MF
+                </button>
+              </div>
+            </section>
+          )}
 
           {/* Model Statistics Panel */}
           <section className="bg-slate-900/50 border border-slate-800 rounded-xl p-5 shadow-sm">
