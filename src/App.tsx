@@ -45,6 +45,7 @@ const DEFAULT_SETTINGS: ImageSettings = {
   keyringDiameter: 4.0,
   keyringX: 0,
   keyringY: 45, // Default placed near top edge
+  colorMergeThreshold: 12, // Default Delta E threshold of 12
 };
 
 // Quick preset palettes for user inspiration
@@ -227,7 +228,8 @@ export default function App() {
       // Perform K-Means Color Quantization
       const { colors: detectedColors, assignments: pixelAssignments } = quantizeColors(
         imgData.data,
-        currentSettings.numColors
+        currentSettings.numColors,
+        currentSettings.colorMergeThreshold
       );
 
       setRawAssignments(pixelAssignments);
@@ -764,6 +766,39 @@ export default function App() {
                     }`}
                   />
                 </button>
+              </div>
+
+              {/* Color Sensitivity / Merge Threshold Slider */}
+              <div className="mb-6 p-4.5 bg-slate-950/60 rounded-xl border border-slate-800 flex flex-col gap-2">
+                <div className="flex items-center justify-between text-xs font-semibold">
+                  <span className="text-slate-200 flex items-center gap-1.5">
+                    Color Sensitivity / Merge Threshold
+                    <span title="Deduplicates visually similar colors based on LAB space perceptual difference (Delta E). Higher values merge more colors." className="cursor-help">
+                      <HelpCircle className="w-3.5 h-3.5 text-slate-500" />
+                    </span>
+                  </span>
+                  <span className="text-cyan-400 font-mono font-bold">{settings.colorMergeThreshold} ΔE</span>
+                </div>
+                <input
+                  type="range"
+                  min="5"
+                  max="30"
+                  step="1"
+                  value={settings.colorMergeThreshold}
+                  onChange={(e) => {
+                    const val = parseInt(e.target.value);
+                    setSettings({ ...settings, colorMergeThreshold: val });
+                    if (originalImage) {
+                      processImage(originalImage, { ...settings, colorMergeThreshold: val });
+                    }
+                  }}
+                  className="w-full h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-cyan-500"
+                />
+                <div className="flex justify-between text-[10px] text-slate-500 font-mono mt-1">
+                  <span>5 (More Colors)</span>
+                  <span>12 (Default)</span>
+                  <span>30 (Fewer Colors)</span>
+                </div>
               </div>
 
               {/* Color Swatches Grid */}
