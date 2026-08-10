@@ -22,6 +22,7 @@ export interface ImageSettings {
   keyringDiameter: number; // diameter of keyring hole in mm
   keyringX: number; // X position of keyring hole in mm
   keyringY: number; // Y position of keyring hole in mm
+  colorMergeThreshold: number; // perceptual color difference threshold (Delta E)
 }
 
 /**
@@ -50,78 +51,180 @@ export function hexToRgb(hex: string): { r: number; g: number; b: number } {
   };
 }
 
-/**
- * Calculates Euclidean distance between two colors in RGB space.
- */
-function colorDistance(
-  c1: { r: number; g: number; b: number },
-  c2: { r: number; g: number; b: number }
-): number {
-  return Math.sqrt((c1.r - c2.r) ** 2 + (c1.g - c2.g) ** 2 + (c1.b - c2.b) ** 2);
+export interface LabColor {
+  L: number;
+  a: number;
+  b: number;
 }
 
 /**
- * Performs K-Means clustering on image pixel data to quantize colors.
+ * Converts RGB to CIELAB space.
+ */
+export function rgbToLab(r: number, g: number, b: number): LabColor {
+  // 1. Normalize RGB to [0, 1]
+  let rNorm = r / 255;
+  let gNorm = g / 255;
+  let bNorm = b / 255;
+
+  // 2. sRGB companding to linear RGB
+  rNorm = rNorm > 0.04045 ? Math.pow((rNorm + 0.055) / 1.055, 2.4) : rNorm / 12.92;
+  gNorm = gNorm > 0.04045 ? Math.pow((gNorm + 0.055) / 1.055, 2.4) : gNorm / 12.92;
+  bNorm = bNorm > 0.04045 ? Math.pow((bNorm + 0.055) / 1.055, 2.4) : bNorm / 12.92;
+
+  // 3. Linear RGB to XYZ (using D65 standard illuminant reference white)
+  const x = rNorm * 0.4124 + gNorm * 0.3576 + bNorm * 0.1805;
+  const y = rNorm * 0.2126 + gNorm * 0.7152 + bNorm * 0.0722;
+  const z = rNorm * 0.0193 + gNorm * 0.1192 + bNorm * 0.9505;
+
+  // 4. XYZ to CIELAB
+  // Reference white D65: [95.047, 100.000, 108.883]
+  const Xn = 95.047;
+  const Yn = 100.000;
+  const Zn = 108.883;
+
+  const xRel = (x * 100) / Xn;
+  const yRel = (y * 100) / Yn;
+  const zRel = (z * 100) / Zn;
+
+  const fX = xRel > 0.008856 ? Math.pow(xRel, 1 / 3) : 7.787 * xRel + 16 / 116;
+  const fY = yRel > 0.008856 ? Math.pow(yRel, 1 / 3) : 7.787 * yRel + 16 / 116;
+  const fZ = zRel > 0.008856 ? Math.pow(zRel, 1 / 3) : 7.787 * zRel + 16 / 116;
+
+  const L = 116 * fY - 16;
+  const aVal = 500 * (fX - fY);
+  const bVal = 200 * (fY - fZ);
+
+  return { L, a: aVal, b: bVal };
+}
+
+/**
+ * Converts CIELAB space to RGB.
+ */
+export function labToRgb(L: number, a: number, b: number): { r: number; g: number; b: number } {
+  // 1. LAB to XYZ
+  const Xn = 95.047;
+  const Yn = 100.000;
+  const Zn = 108.883;
+
+  const fY = (L + 16) / 116;
+  const fX = a / 500 + fY;
+  const fZ = fY - b / 200;
+
+  const xRel = Math.pow(fX, 3) > 0.008856 ? Math.pow(fX, 3) : (fX - 16 / 116) / 7.787;
+  const fY3 = Math.pow(fY, 3);
+  const yRel = fY3 > 0.008856 ? fY3 : (fY - 16 / 116) / 7.787;
+  const zRel = Math.pow(fZ, 3) > 0.008856 ? Math.pow(fZ, 3) : (fZ - 16 / 116) / 7.787;
+
+  const x = (xRel * Xn) / 100;
+  const y = (yRel * Yn) / 100;
+  const z = (zRel * Zn) / 100;
+
+  // 2. XYZ to sRGB
+  let rLinear = x * 3.2406 + y * -1.5372 + z * -0.4986;
+  let gLinear = x * -0.9689 + y * 1.8758 + z * 0.0415;
+  let bLinear = x * 0.0557 + y * -0.2040 + z * 1.0570;
+
+  const convertLinear = (val: number) => {
+    return val > 0.0031308 ? 1.055 * Math.pow(val, 1 / 2.4) - 0.055 : 12.92 * val;
+  };
+
+  const rOut = Math.max(0, Math.min(255, Math.round(convertLinear(rLinear) * 255)));
+  const gOut = Math.max(0, Math.min(255, Math.round(convertLinear(gLinear) * 255)));
+  const bOut = Math.max(0, Math.min(255, Math.round(convertLinear(bLinear) * 255)));
+
+  return { r: rOut, g: gOut, b: bOut };
+}
+
+/**
+ * Calculates Euclidean distance in CIELAB space (Delta E 1976).
+ */
+export function deltaE76(c1: LabColor, c2: LabColor): number {
+  return Math.sqrt((c1.L - c2.L) ** 2 + (c1.a - c2.a) ** 2 + (c1.b - c2.b) ** 2);
+}
+
+/**
+ * Performs K-Means clustering on image pixel data to quantize colors in CIELAB space.
  * Sub-samples pixels to ensure near-instantaneous execution.
  */
 export function quantizeColors(
   pixelData: Uint8ClampedArray,
   numColors: number,
+  colorMergeThreshold: number = 12,
   maxIterations: number = 10
 ): { colors: string[]; assignments: number[] } {
   const len = pixelData.length / 4;
 
-  // 1. Sub-sample pixels for fast centroid training
+  // 1. Sub-sample pixels for fast centroid training, and convert to LAB
   const sampleStep = Math.max(1, Math.floor(len / 3000)); // Train on up to 3000 points
-  const trainingPoints: { r: number; g: number; b: number }[] = [];
+  const trainingPoints: LabColor[] = [];
   for (let i = 0; i < len; i += sampleStep) {
-    trainingPoints.push({
-      r: pixelData[i * 4],
-      g: pixelData[i * 4 + 1],
-      b: pixelData[i * 4 + 2],
-    });
+    trainingPoints.push(
+      rgbToLab(
+        pixelData[i * 4],
+        pixelData[i * 4 + 1],
+        pixelData[i * 4 + 2]
+      )
+    );
   }
 
-  // Find unique colors in trainingPoints to limit total cluster count to actual unique colors
+  // Find unique color count to limit total cluster count
   const uniqueKeys = new Set<number>();
-  for (const pt of trainingPoints) {
-    const key = (pt.r << 16) | (pt.g << 8) | pt.b;
+  for (let i = 0; i < len; i += sampleStep) {
+    const r = pixelData[i * 4];
+    const g = pixelData[i * 4 + 1];
+    const b = pixelData[i * 4 + 2];
+    const key = (r << 16) | (g << 8) | b;
     uniqueKeys.add(key);
   }
   const uniqueColorCount = uniqueKeys.size;
 
-  // We run K-Means with K clusters where K is larger than numColors to capture minor colors
+  // K clusters where K is larger than numColors to capture minor colors
   const K = Math.min(uniqueColorCount, Math.max(24, numColors * 2));
 
-  // 2. Initialize centroids using K-Means++ style selection
-  const centroids: { r: number; g: number; b: number }[] = [];
+  // 2. Initialize centroids using K-Means++ style selection in LAB space
+  const centroids: LabColor[] = [];
   if (trainingPoints.length > 0 && K > 0) {
     centroids.push(trainingPoints[Math.floor(Math.random() * trainingPoints.length)]);
 
     while (centroids.length < K && centroids.length < trainingPoints.length) {
-      let maxDist = -1;
-      let nextCentroid = trainingPoints[0];
+      let bestCandidate: LabColor | null = null;
+      let maxMinDist = -1;
+      let foundValidCandidate = false;
 
-      const candidateCount = Math.min(50, trainingPoints.length);
-      for (let c = 0; c < candidateCount; c++) {
+      const maxAttempts = 100;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
         const candidate = trainingPoints[Math.floor(Math.random() * trainingPoints.length)];
         let minDistToAnyCentroid = Infinity;
         for (const centroid of centroids) {
-          const d = colorDistance(candidate, centroid);
+          const d = deltaE76(candidate, centroid);
           if (d < minDistToAnyCentroid) {
             minDistToAnyCentroid = d;
           }
         }
-        if (minDistToAnyCentroid > maxDist) {
-          maxDist = minDistToAnyCentroid;
-          nextCentroid = candidate;
+
+        if (minDistToAnyCentroid >= colorMergeThreshold) {
+          if (!foundValidCandidate || minDistToAnyCentroid > maxMinDist) {
+            maxMinDist = minDistToAnyCentroid;
+            bestCandidate = candidate;
+            foundValidCandidate = true;
+          }
+        } else if (!foundValidCandidate) {
+          if (minDistToAnyCentroid > maxMinDist) {
+            maxMinDist = minDistToAnyCentroid;
+            bestCandidate = candidate;
+          }
         }
       }
-      centroids.push(nextCentroid);
+
+      if (bestCandidate) {
+        centroids.push(bestCandidate);
+      } else {
+        break;
+      }
     }
   }
 
-  // 3. Iterative clustering to converge the K centroids
+  // 3. Iterative clustering to converge the K centroids in LAB space
   let trainingAssignments = new Int32Array(trainingPoints.length);
   if (centroids.length > 0) {
     for (let iter = 0; iter < maxIterations; iter++) {
@@ -131,7 +234,7 @@ export function quantizeColors(
         let bestIndex = 0;
         let minDist = Infinity;
         for (let k = 0; k < centroids.length; k++) {
-          const d = colorDistance(pt, centroids[k]);
+          const d = deltaE76(pt, centroids[k]);
           if (d < minDist) {
             minDist = d;
             bestIndex = k;
@@ -145,20 +248,20 @@ export function quantizeColors(
 
       if (!changed) break;
 
-      const sums = Array.from({ length: centroids.length }, () => ({ r: 0, g: 0, b: 0, count: 0 }));
+      const sums = Array.from({ length: centroids.length }, () => ({ L: 0, a: 0, b: 0, count: 0 }));
       for (let i = 0; i < trainingPoints.length; i++) {
         const cluster = trainingAssignments[i];
         const pt = trainingPoints[i];
-        sums[cluster].r += pt.r;
-        sums[cluster].g += pt.g;
+        sums[cluster].L += pt.L;
+        sums[cluster].a += pt.a;
         sums[cluster].b += pt.b;
         sums[cluster].count++;
       }
 
       for (let k = 0; k < centroids.length; k++) {
         if (sums[k].count > 0) {
-          centroids[k].r = sums[k].r / sums[k].count;
-          centroids[k].g = sums[k].g / sums[k].count;
+          centroids[k].L = sums[k].L / sums[k].count;
+          centroids[k].a = sums[k].a / sums[k].count;
           centroids[k].b = sums[k].b / sums[k].count;
         }
       }
@@ -167,24 +270,24 @@ export function quantizeColors(
 
   // Ensure we have at least 1 centroid
   if (centroids.length === 0) {
-    centroids.push({ r: 128, g: 128, b: 128 });
+    centroids.push(rgbToLab(128, 128, 128));
   }
 
-  // 4. Assign ALL pixels to the converged K centroids
+  // 4. Assign ALL pixels to the converged K centroids (working in LAB space to find closest centroid)
   const allAssignmentsToK: number[] = [];
   allAssignmentsToK.length = len;
   const counts = new Array(centroids.length).fill(0);
 
   for (let i = 0; i < len; i++) {
-    const pt = {
-      r: pixelData[i * 4],
-      g: pixelData[i * 4 + 1],
-      b: pixelData[i * 4 + 2],
-    };
+    const pt = rgbToLab(
+      pixelData[i * 4],
+      pixelData[i * 4 + 1],
+      pixelData[i * 4 + 2]
+    );
     let bestIndex = 0;
     let minDist = Infinity;
     for (let k = 0; k < centroids.length; k++) {
-      const d = colorDistance(pt, centroids[k]);
+      const d = deltaE76(pt, centroids[k]);
       if (d < minDist) {
         minDist = d;
         bestIndex = k;
@@ -207,44 +310,68 @@ export function quantizeColors(
   const topNCount = Math.min(numColors, centroidWithIndex.length);
   const topNCentroidsWithIndex = centroidWithIndex.slice(0, topNCount);
 
-  // Fill up with random centroids if topNCount is less than numColors
-  const finalCentroids: { r: number; g: number; b: number }[] = topNCentroidsWithIndex.map(x => x.centroid);
-  while (finalCentroids.length < numColors) {
-    finalCentroids.push({ r: Math.random() * 255, g: Math.random() * 255, b: Math.random() * 255 });
-  }
+  // Build the final initial active palette centroids
+  const finalCentroids: LabColor[] = topNCentroidsWithIndex.map(x => x.centroid);
 
-  const finalColors = finalCentroids.map((c) => rgbToHex(c.r, c.g, c.b));
+  // 6. Post-K-Means Consolidation / Deduplication of final centroids
+  const acceptedCentroids: LabColor[] = [];
+  const mapFinalToAccepted = new Int32Array(finalCentroids.length);
 
-  // Build a lookup map from K indices to our final top N indices (0 to numColors - 1)
-  const mapKToTopN = new Int32Array(centroids.length);
+  for (let i = 0; i < finalCentroids.length; i++) {
+    const candidate = finalCentroids[i];
+    let bestMatchIdx = -1;
+    let minDist = Infinity;
 
-  for (let k = 0; k < centroids.length; k++) {
-    // Check if this k centroid is one of the top N dominant centroids
-    const topIdx = topNCentroidsWithIndex.findIndex(x => x.originalIdx === k);
-    if (topIdx !== -1) {
-      mapKToTopN[k] = topIdx;
-    } else {
-      // Find the mathematically CLOSEST color among the top N dominant colors (using Euclidean distance)
-      const currentCentroid = centroids[k];
-      let bestTopIdx = 0;
-      let minDist = Infinity;
-      for (let n = 0; n < topNCount; n++) {
-        const d = colorDistance(currentCentroid, finalCentroids[n]);
-        if (d < minDist) {
-          minDist = d;
-          bestTopIdx = n;
-        }
+    for (let j = 0; j < acceptedCentroids.length; j++) {
+      const d = deltaE76(candidate, acceptedCentroids[j]);
+      if (d < minDist) {
+        minDist = d;
+        bestMatchIdx = j;
       }
-      mapKToTopN[k] = bestTopIdx;
+    }
+
+    if (minDist < colorMergeThreshold && bestMatchIdx !== -1) {
+      mapFinalToAccepted[i] = bestMatchIdx;
+    } else {
+      acceptedCentroids.push(candidate);
+      mapFinalToAccepted[i] = acceptedCentroids.length - 1;
     }
   }
 
-  // 6. Map all pixel assignments to final top N indices
+  // Convert the accepted LAB centroids back to RGB and hex format
+  const finalColors = acceptedCentroids.map(c => {
+    const rgb = labToRgb(c.L, c.a, c.b);
+    return rgbToHex(rgb.r, rgb.g, rgb.b);
+  });
+
+  // Build the complete lookup mapping from K original centroids down to our final accepted centroids
+  const mapKToAccepted = new Int32Array(centroids.length);
+
+  for (let k = 0; k < centroids.length; k++) {
+    const topIdx = topNCentroidsWithIndex.findIndex(x => x.originalIdx === k);
+    if (topIdx !== -1) {
+      mapKToAccepted[k] = mapFinalToAccepted[topIdx];
+    } else {
+      const currentCentroid = centroids[k];
+      let bestAcceptedIdx = 0;
+      let minDist = Infinity;
+      for (let aIdx = 0; aIdx < acceptedCentroids.length; aIdx++) {
+        const d = deltaE76(currentCentroid, acceptedCentroids[aIdx]);
+        if (d < minDist) {
+          minDist = d;
+          bestAcceptedIdx = aIdx;
+        }
+      }
+      mapKToAccepted[k] = bestAcceptedIdx;
+    }
+  }
+
+  // 7. Map all pixel assignments to final accepted indices
   const finalAssignments: number[] = [];
   finalAssignments.length = len;
   for (let i = 0; i < len; i++) {
     const kIdx = allAssignmentsToK[i];
-    finalAssignments[i] = mapKToTopN[kIdx];
+    finalAssignments[i] = mapKToAccepted[kIdx];
   }
 
   return {
